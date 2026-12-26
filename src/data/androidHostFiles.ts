@@ -62,10 +62,28 @@ android.nonTransitiveRClass=true
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.0"
 }
 
-val udKeystorePath = System.getenv("UD_KEYSTORE_PATH")
-    ?: "\${System.getProperty("user.home")}/.android/ultimatedisplay.jks"
-val udKeystoreFile = file(udKeystorePath)
-val udVersionCodeProp = (findProperty("udVersionCode") as? String)?.toIntOrNull()
+val udKeystoreFile = run {
+    val envPath = System.getenv("UD_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    if (envPath != null && file(envPath).exists()) {
+        file(envPath)
+    } else {
+        val repoP12 = rootProject.file("../android-signing/ultimatedisplay-signing.p12")
+        if (repoP12.exists()) {
+            repoP12
+        } else {
+            val repoB64 = rootProject.file("../android-signing/ultimatedisplay-signing.p12.b64")
+            if (repoB64.exists()) {
+                val outFile = layout.buildDirectory.file("signing/ultimatedisplay-signing.p12").get().asFile
+                outFile.parentFile.mkdirs()
+                outFile.writeBytes(java.util.Base64.getMimeDecoder().decode(repoB64.readText()))
+                outFile
+            } else {
+                file("\${System.getProperty("user.home")}/.android/ultimatedisplay-signing.p12")
+            }
+        }
+    }
+}
+val udVersionCodeProp = providers.gradleProperty("udVersionCode").orNull?.toIntOrNull()
 
 android {
     namespace = "${pkg}"
@@ -75,38 +93,38 @@ android {
         applicationId = "${pkg}"
         minSdk = 31
         targetSdk = 35
-        versionCode = udVersionCodeProp ?: 10
-        versionName = "2.2.0"
+        versionCode = udVersionCodeProp ?: 200
+        versionName = "2.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
-    if (udKeystoreFile.exists()) {
-        signingConfigs {
-            create("stable") {
+    signingConfigs {
+        getByName("debug") {
+            if (udKeystoreFile.exists()) {
                 storeFile = udKeystoreFile
-                storePassword = System.getenv("UD_KEYSTORE_PASS") ?: "ultimatedisplay-update-key"
-                keyAlias = System.getenv("UD_KEY_ALIAS") ?: "ultimatedisplay"
-                keyPassword = System.getenv("UD_KEY_PASS")
-                    ?: System.getenv("UD_KEYSTORE_PASS")
+                storeType = "PKCS12"
+                storePassword = System.getenv("UD_KEYSTORE_PASS")?.ifBlank { null } ?: "ultimatedisplay-update-key"
+                keyAlias = System.getenv("UD_KEY_ALIAS")?.ifBlank { null } ?: "ultimatedisplay"
+                keyPassword = System.getenv("UD_KEY_PASS")?.ifBlank { null }
+                    ?: System.getenv("UD_KEYSTORE_PASS")?.ifBlank { null }
                     ?: "ultimatedisplay-update-key"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
 
     buildTypes {
         getByName("debug") {
-            if (udKeystoreFile.exists()) {
-                signingConfig = signingConfigs.getByName("stable")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
         getByName("release") {
             isMinifyEnabled = false
-            if (udKeystoreFile.exists()) {
-                signingConfig = signingConfigs.getByName("stable")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -164,6 +182,7 @@ dependencies {
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <queries>
         <intent>
@@ -191,6 +210,12 @@ dependencies {
             <meta-data
                 android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
                 android:resource="@xml/usb_accessory_filter" />
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
+                android:resource="@xml/usb_device_filter" />
         </activity>
 
         <activity
@@ -231,7 +256,7 @@ dependencies {
       name: 'usb_accessory_filter.xml',
       category: 'android-host',
       language: 'xml',
-      summary: 'AOA v2 USB-Filter für automatische Kopplung per USB-C.',
+      summary: 'AOA v2 USB-Filter für automatische Kopplung per USB-C (Pixel als Accessory).',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <usb-accessory
@@ -239,6 +264,281 @@ dependencies {
         model="ExternalMonitor"
         version="1.0" />
 </resources>
+`,
+    },
+    {
+      path: 'android-host/app/src/main/res/xml/usb_device_filter.xml',
+      name: 'usb_device_filter.xml',
+      category: 'android-host',
+      language: 'xml',
+      summary: 'AOA v2 USB-Host-Filter wenn das Pixel 9a selbst das steuernde USB-C-Gerät ist.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <usb-device vendor-id="6353" product-id="11520" />
+    <usb-device vendor-id="6353" product-id="11521" />
+    <usb-device vendor-id="6353" product-id="11522" />
+    <usb-device vendor-id="6353" product-id="11523" />
+    <usb-device vendor-id="6353" product-id="11524" />
+    <usb-device vendor-id="6353" product-id="11525" />
+</resources>
+`,
+    },
+    {
+      path: `android-host/app/src/main/java/${pkgPath}/HostUsbHostBridge.kt`,
+      name: 'HostUsbHostBridge.kt',
+      category: 'android-host',
+      language: 'kotlin',
+      summary: 'Dual-Role USB-C Host-Brücke: funktioniert direkt wenn das Pixel 9a „Dieses Gerät“ (steuerndes USB-Gerät) ist.',
+      content: `package ${pkg}
+
+import android.hardware.usb.UsbConstants
+import android.hardware.usb.UsbDevice
+import android.hardware.usb.UsbDeviceConnection
+import android.hardware.usb.UsbEndpoint
+import android.hardware.usb.UsbInterface
+import android.hardware.usb.UsbManager
+import android.os.ParcelFileDescriptor
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Ermöglicht USB-C AOA v2 auch dann, wenn das Smartphone (Pixel 9a) selbst
+ * das steuernde USB-Host-Gerät („Dieses Gerät“) ist und das Tablet das angeschlossene Gerät.
+ * Koppelt die Bulk-IN/OUT-Endpunkte über ein lokales SocketPair direkt an Rusts attachUsbFd().
+ */
+class HostUsbHostBridge(private val usbManager: UsbManager) {
+
+    companion object {
+        private const val GOOGLE_VID = 0x18D1
+        private const val AOA_PID_MIN = 0x2D00
+        private const val AOA_PID_MAX = 0x2D05
+        private const val MAX_CHUNK = 16 * 1024
+
+        private const val AOA_GET_PROTOCOL = 51
+        private const val AOA_SEND_STRING = 52
+        private const val AOA_START_ACCESSORY = 53
+
+        private const val MANUFACTURER = "UltimateDisplay"
+        private const val MODEL = "ExternalMonitor"
+        private const val DESCRIPTION = "Low-Latency Secondary Display"
+        private const val VERSION = "1.0"
+        private const val URI = "https://ultimatedisplay.local"
+        private const val SERIAL = "DB-HOST-001"
+    }
+
+    private val running = AtomicBoolean(false)
+    @Volatile
+    private var activeDeviceName: String? = null
+    private var activeConn: UsbDeviceConnection? = null
+    private var activeInterface: UsbInterface? = null
+    private var localSidePfd: ParcelFileDescriptor? = null
+
+    fun isAoaDevice(device: UsbDevice): Boolean {
+        return device.vendorId == GOOGLE_VID && device.productId in AOA_PID_MIN..AOA_PID_MAX
+    }
+
+    fun findAoaDevice(): UsbDevice? {
+        return usbManager.deviceList.values.firstOrNull { isAoaDevice(it) }
+    }
+
+    fun findSwitchableTablet(): UsbDevice? {
+        return usbManager.deviceList.values.firstOrNull { dev ->
+            !isAoaDevice(dev) && dev.deviceClass != UsbConstants.USB_CLASS_HUB
+        }
+    }
+
+    fun isStreamingDevice(deviceName: String): Boolean {
+        return running.get() && activeDeviceName == deviceName
+    }
+
+    fun switchTabletToAccessoryMode(device: UsbDevice): Boolean {
+        val conn = usbManager.openDevice(device) ?: return false
+        try {
+            val protoBuf = ByteArray(2)
+            val res = conn.controlTransfer(
+                UsbConstants.USB_DIR_IN or UsbConstants.USB_TYPE_VENDOR,
+                AOA_GET_PROTOCOL,
+                0,
+                0,
+                protoBuf,
+                protoBuf.size,
+                1000
+            )
+            if (res < 2) return false
+            val aoaVersion = (protoBuf[0].toInt() and 0xFF) or ((protoBuf[1].toInt() and 0xFF) shl 8)
+            if (aoaVersion < 1) return false
+
+            sendAoaString(conn, 0, MANUFACTURER)
+            sendAoaString(conn, 1, MODEL)
+            sendAoaString(conn, 2, DESCRIPTION)
+            sendAoaString(conn, 3, VERSION)
+            sendAoaString(conn, 4, URI)
+            sendAoaString(conn, 5, SERIAL)
+
+            val started = conn.controlTransfer(
+                UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_VENDOR,
+                AOA_START_ACCESSORY,
+                0,
+                0,
+                null,
+                0,
+                1000
+            )
+            return started >= 0
+        } finally {
+            conn.close()
+        }
+    }
+
+    fun startBridge(device: UsbDevice, onDisconnected: () -> Unit): Boolean {
+        if (isStreamingDevice(device.deviceName)) return true
+        stop()
+
+        val conn = usbManager.openDevice(device) ?: return false
+        var chosenIntf: UsbInterface? = null
+        var epIn: UsbEndpoint? = null
+        var epOut: UsbEndpoint? = null
+
+        for (i in 0 until device.interfaceCount) {
+            val intf = device.getInterface(i)
+            var foundIn: UsbEndpoint? = null
+            var foundOut: UsbEndpoint? = null
+            for (e in 0 until intf.endpointCount) {
+                val ep = intf.getEndpoint(e)
+                if (ep.type == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                    if (ep.direction == UsbConstants.USB_DIR_IN && foundIn == null) foundIn = ep
+                    else if (ep.direction == UsbConstants.USB_DIR_OUT && foundOut == null) foundOut = ep
+                }
+            }
+            if (foundIn != null && foundOut != null) {
+                if (conn.claimInterface(intf, true)) {
+                    chosenIntf = intf
+                    epIn = foundIn
+                    epOut = foundOut
+                    break
+                }
+            }
+        }
+
+        if (chosenIntf == null || epIn == null || epOut == null) {
+            conn.close()
+            return false
+        }
+
+        val pair = try {
+            ParcelFileDescriptor.createSocketPair()
+        } catch (_: Throwable) {
+            conn.releaseInterface(chosenIntf)
+            conn.close()
+            return false
+        }
+
+        val rustFd = pair[0].detachFd()
+        val bridgePfd = pair[1]
+
+        activeConn = conn
+        activeInterface = chosenIntf
+        localSidePfd = bridgePfd
+        activeDeviceName = device.deviceName
+        running.set(true)
+
+        NativeBridge.attachUsbFd(rustFd)
+
+        val bulkOut = epOut
+        val bulkIn = epIn
+
+        // Thread 1: Rust StreamHub -> SocketPair -> USB Bulk OUT -> Tablet
+        Thread({
+            val buf = ByteArray(MAX_CHUNK)
+            try {
+                val fis = FileInputStream(bridgePfd.fileDescriptor)
+                while (running.get()) {
+                    val read = fis.read(buf)
+                    if (read <= 0) break
+                    var pos = 0
+                    while (pos < read && running.get()) {
+                        val sent = conn.bulkTransfer(bulkOut, buf, pos, read - pos, 500)
+                        if (sent < 0) {
+                            if (!usbManager.deviceList.containsKey(device.deviceName)) {
+                                running.set(false)
+                            }
+                            break
+                        }
+                        pos += sent
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                val wasRunning = running.getAndSet(false)
+                cleanupInternal()
+                if (wasRunning) onDisconnected()
+            }
+        }, "ud-host-usb-out").apply { isDaemon = true; start() }
+
+        // Thread 2: Tablet -> USB Bulk IN -> SocketPair -> Rust StreamHub (Touch/Nav/Config)
+        Thread({
+            val buf = ByteArray(MAX_CHUNK)
+            try {
+                val fos = FileOutputStream(bridgePfd.fileDescriptor)
+                while (running.get()) {
+                    val n = conn.bulkTransfer(bulkIn, buf, buf.size, 250)
+                    if (n > 0) {
+                        fos.write(buf, 0, n)
+                    } else if (n < 0) {
+                        if (!usbManager.deviceList.containsKey(device.deviceName)) {
+                            break
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                val wasRunning = running.getAndSet(false)
+                cleanupInternal()
+                if (wasRunning) onDisconnected()
+            }
+        }, "ud-host-usb-in").apply { isDaemon = true; start() }
+
+        return true
+    }
+
+    fun stop() {
+        running.set(false)
+        cleanupInternal()
+    }
+
+    private fun cleanupInternal() {
+        activeDeviceName = null
+        try {
+            localSidePfd?.close()
+        } catch (_: Throwable) {
+        }
+        localSidePfd = null
+        try {
+            activeInterface?.let { activeConn?.releaseInterface(it) }
+        } catch (_: Throwable) {
+        }
+        activeInterface = null
+        try {
+            activeConn?.close()
+        } catch (_: Throwable) {
+        }
+        activeConn = null
+    }
+
+    private fun sendAoaString(conn: UsbDeviceConnection, index: Int, value: String) {
+        val bytes = (value + "\\u0000").toByteArray(Charsets.UTF_8)
+        conn.controlTransfer(
+            UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_VENDOR,
+            AOA_SEND_STRING,
+            0,
+            index,
+            bytes,
+            bytes.size,
+            1000
+        )
+    }
+}
 `,
     },
     {
@@ -1060,6 +1360,7 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.IBinder
+import androidx.core.content.ContextCompat
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -1081,16 +1382,27 @@ class HostStreamService : Service(), RemoteInputCallback {
     private val daemonWriteLock = Any()
     private val serviceRunning = AtomicBoolean(false)
     private var usbReceiverRegistered = false
+    private var hostUsbBridge: HostUsbHostBridge? = null
+    private val usbHandshakeInProgress = AtomicBoolean(false)
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_USB_PERMISSION, UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                ACTION_USB_PERMISSION,
+                UsbManager.ACTION_USB_ACCESSORY_ATTACHED,
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     attachUsbAccessoryIfPresent()
                 }
-                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
-                    usbAttached = false
-                    updateForegroundNotification()
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED,
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val usbMgr = getSystemService(USB_SERVICE) as UsbManager
+                    val stillHasAcc = usbMgr.accessoryList?.isNotEmpty() == true
+                    val stillHasAoa = hostUsbBridge?.findAoaDevice() != null
+                    if (!stillHasAcc && !stillHasAoa) {
+                        hostUsbBridge?.stop()
+                        usbAttached = false
+                        updateForegroundNotification()
+                    }
                 }
             }
         }
@@ -1117,13 +1429,17 @@ class HostStreamService : Service(), RemoteInputCallback {
             callback = this
         )
 
-        // 2. USB-C AOA v2 Hotplug & sofortige Erkennung
+        // 2. Dual-Role USB-C AOA v2 (sowohl Pixel=Host „Dieses Gerät“ als auch Pixel=Accessory!)
+        val usbMgr = getSystemService(USB_SERVICE) as UsbManager
+        hostUsbBridge = HostUsbHostBridge(usbMgr)
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
             addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
-        registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         usbReceiverRegistered = true
         attachUsbAccessoryIfPresent()
 
@@ -1281,24 +1597,82 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     internal fun attachUsbAccessoryIfPresent() {
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
-        val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: run {
-            usbAttached = false
-            updateForegroundNotification()
+
+        // Rolle A: Tablet ist USB-Host, Smartphone (Pixel 9a) ist USB-Accessory
+        val accessory: UsbAccessory? = usbManager.accessoryList?.firstOrNull()
+        if (accessory != null) {
+            if (usbManager.hasPermission(accessory)) {
+                val pfd = usbManager.openAccessory(accessory) ?: return
+                NativeBridge.attachUsbFd(pfd.detachFd())
+                usbAttached = true
+                updateForegroundNotification()
+            } else {
+                val permIntent = PendingIntent.getBroadcast(
+                    this,
+                    303,
+                    Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+                usbManager.requestPermission(accessory, permIntent)
+            }
             return
         }
-        if (usbManager.hasPermission(accessory)) {
-            val pfd = usbManager.openAccessory(accessory) ?: return
-            NativeBridge.attachUsbFd(pfd.detachFd())
-            usbAttached = true
-            updateForegroundNotification()
-        } else {
-            val permIntent = PendingIntent.getBroadcast(
-                this,
-                303,
-                Intent(ACTION_USB_PERMISSION).setPackage(packageName),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            )
-            usbManager.requestPermission(accessory, permIntent)
+
+        // Rolle B: Smartphone (Pixel 9a) ist selbst das steuernde USB-Host-Gerät („Dieses Gerät“)
+        val bridge = hostUsbBridge ?: return
+        val aoaTablet = bridge.findAoaDevice()
+        if (aoaTablet != null) {
+            if (!usbManager.hasPermission(aoaTablet)) {
+                val permIntent = PendingIntent.getBroadcast(
+                    this,
+                    304,
+                    Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+                usbManager.requestPermission(aoaTablet, permIntent)
+                return
+            }
+            if (bridge.startBridge(aoaTablet) {
+                    usbAttached = false
+                    updateForegroundNotification()
+                }
+            ) {
+                usbAttached = true
+                updateForegroundNotification()
+            }
+            return
+        }
+
+        val tabletDev = bridge.findSwitchableTablet()
+        if (tabletDev != null) {
+            if (!usbManager.hasPermission(tabletDev)) {
+                val permIntent = PendingIntent.getBroadcast(
+                    this,
+                    305,
+                    Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+                usbManager.requestPermission(tabletDev, permIntent)
+                return
+            }
+            if (usbHandshakeInProgress.compareAndSet(false, true)) {
+                Thread({
+                    try {
+                        if (bridge.switchTabletToAccessoryMode(tabletDev)) {
+                            val deadline = System.currentTimeMillis() + 5000L
+                            while (serviceRunning.get() && System.currentTimeMillis() < deadline) {
+                                Thread.sleep(350L)
+                                if (bridge.findAoaDevice() != null) {
+                                    attachUsbAccessoryIfPresent()
+                                    break
+                                }
+                            }
+                        }
+                    } finally {
+                        usbHandshakeInProgress.set(false)
+                    }
+                }, "ud-host-aoa-switch").apply { isDaemon = true; start() }
+            }
         }
     }
 
@@ -1472,6 +1846,8 @@ class HostStreamService : Service(), RemoteInputCallback {
             }
             usbReceiverRegistered = false
         }
+        hostUsbBridge?.stop()
+        hostUsbBridge = null
 
         try {
             daemonSocket?.close()
@@ -1726,7 +2102,7 @@ class MainActivity : ComponentActivity() {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v\${info.versionName} (Build \${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v2.2.0"
+            "v2.3.1"
         }
 
         setContent {
@@ -1956,7 +2332,7 @@ class MainActivity : ComponentActivity() {
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = "Integrierte Desktop-Freigabe (ohne Shizuku, ohne Root)",
+                                    text = "Einmalige lokale Freigabe (nur für Android-Desktop-Rechte — ohne Shizuku & ohne Root)",
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
@@ -1965,7 +2341,7 @@ class MainActivity : ComponentActivity() {
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
-                                    text = "Einmalig koppeln: Tippe unten auf „Kopplung starten“, aktiviere in den Entwickleroptionen „WLAN-Debugging“ → „Gerät mit Pairing-Code koppeln“, ziehe die Benachrichtigungsleiste herunter und gib den 6-stelligen Code direkt in der UltimateDisplay-Meldung ein.",
+                                    text = "Android erlaubt den echten Desktop-Modus ohne PC nur nach einmaliger lokaler Kopplung auf diesem Handy (127.0.0.1). Der eigentliche Bild- & Touch-Stream läuft anschließend direkt per USB-C (in beide Richtungen — auch mit dem Pixel als steuerndem Gerät) oder über WLAN.",
                                     style = MaterialTheme.typography.bodySmall
                                 )
 

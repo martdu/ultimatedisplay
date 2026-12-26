@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.RectF
+import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.nsd.NsdManager
@@ -68,7 +69,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
 
     private lateinit var usbManager: UsbManager
     private lateinit var aoaManager: UsbHostAoaManager
-    private var usbSession: UsbAoaStreamSession? = null
+    private var usbSession: UsbStreamHandle? = null
     private var usbReceiverRegistered = false
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
@@ -95,16 +96,24 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED,
+                UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
                     usbPromptDismissed = false
                     refreshUsbState()
                     if (pendingSwitchToUsb) {
                         attemptUsbSwitch()
+                    } else if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED &&
+                        activeTransport == ActiveTransport.NONE
+                    ) {
+                        connectOverUsbC()
                     }
                 }
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                UsbManager.ACTION_USB_DEVICE_DETACHED,
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
                     refreshUsbState()
-                    if (activeTransport == ActiveTransport.USB_C && aoaManager.findAoaAccessoryDevice() == null) {
+                    val hasAnyUsb = aoaManager.findAttachedAccessory() != null ||
+                        aoaManager.findAoaAccessoryDevice() != null
+                    if (activeTransport == ActiveTransport.USB_C && !hasAnyUsb) {
                         handleUsbDetachedWhileStreaming()
                     }
                 }
@@ -115,9 +124,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                         attemptUsbSwitch()
                     } else if (!granted && pendingSwitchToUsb) {
                         pendingSwitchToUsb = false
-                        usbCableState = if (aoaManager.findAoaAccessoryDevice() != null) UsbCableState.AOA_READY
-                        else if (aoaManager.findSwitchableAndroidDevice() != null) UsbCableState.PHONE_DETECTED
-                        else UsbCableState.NONE
+                        refreshUsbState()
                         showNotice("USB-Freigabe abgelehnt")
                     }
                 }
@@ -222,7 +229,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v${info.versionName} (Build ${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v2.2.0"
+            "v2.3.1"
         }
 
         usbManager = getSystemService(USB_SERVICE) as UsbManager
@@ -231,12 +238,19 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         val usbFilter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
             addAction(ACTION_USB_PERMISSION)
         }
         ContextCompat.registerReceiver(this, usbReceiver, usbFilter, ContextCompat.RECEIVER_EXPORTED)
         usbReceiverRegistered = true
         refreshUsbState()
         startMdnsDiscovery()
+
+        // Falls das Smartphone beim Start bereits per USB-C (Accessory) verbunden ist -> sofort starten
+        if (aoaManager.findAttachedAccessory() != null) {
+            connectOverUsbC()
+        }
 
         setContent {
             var manualIp by remember { mutableStateOf(savedIp ?: "192.168.178.42") }
@@ -730,8 +744,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
     }
 
     private fun refreshUsbState() {
-        val aoaDev = aoaManager.findAoaAccessoryDevice()
-        if (aoaDev != null) {
+        if (aoaManager.findAttachedAccessory() != null || aoaManager.findAoaAccessoryDevice() != null) {
             usbCableState = UsbCableState.AOA_READY
             return
         }
@@ -783,6 +796,20 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
     }
 
     private fun attemptUsbSwitch() {
+        // Rolle B: Smartphone (Pixel 9a) ist das steuernde USB-Gerät, Tablet ist USB-Accessory
+        val acc = aoaManager.findAttachedAccessory()
+        if (acc != null) {
+            if (!usbManager.hasPermission(acc)) {
+                requestUsbAccessoryPermission(acc)
+                return
+            }
+            pendingSwitchToUsb = false
+            usbCableState = UsbCableState.AOA_READY
+            startUsbCTransport(accessory = acc, aoaDevice = null)
+            return
+        }
+
+        // Rolle A: Tablet ist USB-Host, Smartphone ist bereits im AOA-Modus
         val aoaDev = aoaManager.findAoaAccessoryDevice()
         if (aoaDev != null) {
             if (!usbManager.hasPermission(aoaDev)) {
@@ -791,10 +818,11 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
             }
             pendingSwitchToUsb = false
             usbCableState = UsbCableState.AOA_READY
-            startUsbCTransport(aoaDev)
+            startUsbCTransport(accessory = null, aoaDevice = aoaDev)
             return
         }
 
+        // Rolle A: Tablet ist USB-Host, Smartphone erst per AOA-Handshake umschalten
         val phoneDev = aoaManager.findSwitchableAndroidDevice()
         if (phoneDev == null) {
             pendingSwitchToUsb = false
@@ -819,12 +847,10 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                 }
                 return@Thread
             }
-            // Auf Re-Enumeration als AOA Accessory warten (bis 5 Sek., auch wenn ROM keinen Broadcast sendet)
             val deadline = System.currentTimeMillis() + 5000L
             while (pendingSwitchToUsb && System.currentTimeMillis() < deadline) {
                 Thread.sleep(350L)
-                val ready = aoaManager.findAoaAccessoryDevice()
-                if (ready != null) {
+                if (aoaManager.findAttachedAccessory() != null || aoaManager.findAoaAccessoryDevice() != null) {
                     runOnUiThread {
                         if (pendingSwitchToUsb) {
                             attemptUsbSwitch()
@@ -853,7 +879,17 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         usbManager.requestPermission(device, pi)
     }
 
-    private fun startUsbCTransport(aoaDevice: UsbDevice) {
+    private fun requestUsbAccessoryPermission(accessory: UsbAccessory) {
+        val pi = PendingIntent.getBroadcast(
+            this,
+            405,
+            Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+        usbManager.requestPermission(accessory, pi)
+    }
+
+    private fun startUsbCTransport(accessory: UsbAccessory?, aoaDevice: UsbDevice?) {
         val wasAlreadyStreaming = (activeTransport != ActiveTransport.NONE && surfaceHolderRef != null)
         stopAllTransportStreams()
         resetDecoderForTransportSwitch()
@@ -862,7 +898,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         streamModeLabel = "Verbinde über USB-C…"
         statusMessage = "Verbunden über USB-C"
         if (wasAlreadyStreaming) {
-            openUsbSessionInternal(aoaDevice)
+            openUsbSessionInternal(accessory, aoaDevice)
             showNotice("Auf USB-C gewechselt")
         }
     }
@@ -874,13 +910,18 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                 startLanStreamInternal(ip, activeHostPort)
             }
             ActiveTransport.USB_C -> {
+                val acc = aoaManager.findAttachedAccessory()
+                if (acc != null && usbManager.hasPermission(acc)) {
+                    openUsbSessionInternal(acc, null)
+                    return
+                }
                 val aoa = aoaManager.findAoaAccessoryDevice()
                 if (aoa != null && usbManager.hasPermission(aoa)) {
-                    openUsbSessionInternal(aoa)
-                } else {
-                    pendingSwitchToUsb = true
-                    attemptUsbSwitch()
+                    openUsbSessionInternal(null, aoa)
+                    return
                 }
+                pendingSwitchToUsb = true
+                attemptUsbSwitch()
             }
             ActiveTransport.NONE -> Unit
         }
@@ -905,11 +946,15 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         }, 350L)
     }
 
-    private fun openUsbSessionInternal(aoaDevice: UsbDevice) {
+    private fun openUsbSessionInternal(accessory: UsbAccessory?, aoaDevice: UsbDevice?) {
         hasFirstFrame.set(false)
         streamFrames = 0L
         streamModeLabel = "USB-C Stream startet…"
-        val session = aoaManager.openBulkStream(aoaDevice, this)
+        val session = when {
+            accessory != null -> aoaManager.openAccessoryStream(accessory, this)
+            aoaDevice != null -> aoaManager.openBulkStream(aoaDevice, this)
+            else -> null
+        }
         if (session == null) {
             showNotice("USB-C Port konnte nicht geöffnet werden")
             handleUsbDetachedWhileStreaming()

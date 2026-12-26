@@ -10,6 +10,7 @@ class TouchBackchannelView(
 ) : SurfaceView(context) {
 
     var remoteAspectRatio: Float = 1920.toFloat() / 1200.toFloat()
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val viewW = width.toFloat().coerceAtLeast(1f)
@@ -33,36 +34,54 @@ class TouchBackchannelView(
         }
 
         val masked = event.actionMasked
-        val indices: IntRange = when (masked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN,
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                event.actionIndex..event.actionIndex
+        val targetIndex: Int = when (masked) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                0
             }
-            else -> 0 until event.pointerCount
+            MotionEvent.ACTION_MOVE -> {
+                val idx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId)
+                } else 0
+                if (idx < 0) return true
+                idx
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val idx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: event.actionIndex
+                } else event.actionIndex
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                idx
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upId = event.getPointerId(event.actionIndex)
+                if (upId != activePointerId) return true
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                event.actionIndex
+            }
+            else -> return true
         }
 
         val wireAction = when (masked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> 0
+            MotionEvent.ACTION_DOWN -> 0
             MotionEvent.ACTION_MOVE -> 1
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> 2
             else -> 3
         }
 
-        for (i in indices) {
-            val rawX = ((event.getX(i) - offsetX) / contentW).coerceIn(0f, 1f)
-            val rawY = ((event.getY(i) - offsetY) / contentH).coerceIn(0f, 1f)
-            val normX = (rawX * 65535f).toInt()
-            val normY = (rawY * 65535f).toInt()
-            val pressure = (event.getPressure(i).coerceIn(0f, 1f) * 65535f).toInt()
+        val rawX = ((event.getX(targetIndex) - offsetX) / contentW).coerceIn(0f, 1f)
+        val rawY = ((event.getY(targetIndex) - offsetY) / contentH).coerceIn(0f, 1f)
+        val normX = (rawX * 65535f).toInt()
+        val normY = (rawY * 65535f).toInt()
+        val pressure = (event.getPressure(targetIndex).coerceIn(0f, 1f) * 65535f).toInt()
 
-            val toolType = when (event.getToolType(i)) {
-                MotionEvent.TOOL_TYPE_STYLUS -> 2
-                MotionEvent.TOOL_TYPE_MOUSE -> 3
-                else -> 1
-            }
-
-            onTouchPacket(wireAction, event.getPointerId(i), toolType, normX, normY, pressure)
+        val toolType = when (event.getToolType(targetIndex)) {
+            MotionEvent.TOOL_TYPE_STYLUS -> 2
+            MotionEvent.TOOL_TYPE_MOUSE -> 3
+            else -> 1
         }
+
+        onTouchPacket(wireAction, event.getPointerId(targetIndex), toolType, normX, normY, pressure)
         return true
     }
 }

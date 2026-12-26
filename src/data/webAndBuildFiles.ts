@@ -51,7 +51,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
 <body>
   <header id="topBar">
     <div class="meta">
-      <strong>UltimateDisplay v2.2.0</strong>
+      <strong>UltimateDisplay v2.3.1</strong>
       <span class="transport-pill" title="Browser-Verbindung über lokales Netzwerk"><span class="transport-dot"></span>WLAN · Browser</span>
       <span id="status">Verbinde…</span>
       <span id="resBadge" style="color:#38bdf8;font-family:monospace;">—</span>
@@ -99,7 +99,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
     <canvas id="screen" width="${cfg.width}" height="${cfg.height}"></canvas>
     <div id="waiting">
       <div id="waitTitle" style="font-size:16px;font-weight:600;">Warte auf Android-Desktop vom Smartphone…</div>
-      <small id="waitHint">Öffne UltimateDisplay Host (v2.2.0) auf dem Smartphone, tippe auf „Echten Android-Desktop starten“ und wähle oben bei Bedarf deine Wunsch-Auflösung.</small>
+      <small id="waitHint">Öffne UltimateDisplay Host (v2.3.1) auf dem Smartphone, tippe auf „Echten Android-Desktop starten“ und wähle oben bei Bedarf deine Wunsch-Auflösung.</small>
     </div>
   </main>
 
@@ -575,34 +575,78 @@ echo ">> Fertig! libultimatedisplay.so liegt in android-host und android-receive
 `,
     },
     {
+      path: 'android-signing/ultimatedisplay-signing.p12.b64',
+      name: 'ultimatedisplay-signing.p12.b64',
+      category: 'root',
+      language: 'markdown',
+      summary: 'Dauerhafter deterministischer Android-Signatur-Keystore (PKCS12, SHA-256: 183e44db...e546), damit APK-Updates ohne Deinstallation immer funktionieren.',
+      content: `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
+Iim8i6Z5yMztV2YECNV86uPRfuonAgIIAA==
+`,
+    },
+    {
       path: '.github/workflows/build-apks.yml',
       name: 'build-apks.yml',
       category: 'root',
       language: 'yaml',
-      summary: 'GitHub Actions Workflow: Nutzt das vorinstallierte Android SDK (ohne deprecated sdkmanager tools) und baut beide APKs.',
+      summary: 'GitHub Actions Workflow: Signiert beide APKs dauerhaft mit dem im Repo verankerten Keystore und prüft den SHA-256-Fingerabdruck via apksigner.',
       content: `name: Build Android APKs (Rust + Gradle)
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
-  schedule:
-    # Alle 5 Tage den Signatur-Keystore im Cache auffrischen, damit direkte App-Updates dauerhaft funktionieren
-    - cron: '0 4 */5 * *'
 
 jobs:
-  keep-keystore-alive:
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Signatur-Keystore-Cache auffrischen
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.android/ultimatedisplay.jks
-          key: ud-stable-signing-keystore-v1
-
   build-apks:
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -617,46 +661,37 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Stabilen Signatur-Keystore aus Cache wiederherstellen
-        uses: actions/cache@v4
-        with:
-          path: ~/.android/ultimatedisplay.jks
-          key: ud-stable-signing-keystore-v1
-
-      - name: Stabilen Signatur-Keystore für einfache Updates vorbereiten
+      - name: Dauerhaften Signatur-Keystore für direkte Updates vorbereiten
         env:
           UD_KEYSTORE_BASE64: \${{ secrets.UD_KEYSTORE_BASE64 }}
           UD_KEYSTORE_PASS: \${{ secrets.UD_KEYSTORE_PASS }}
           UD_KEY_ALIAS: \${{ secrets.UD_KEY_ALIAS }}
           UD_KEY_PASS: \${{ secrets.UD_KEY_PASS }}
         run: |
-          mkdir -p "\$HOME/.android"
-          KEYSTORE="\$HOME/.android/ultimatedisplay.jks"
+          mkdir -p "\$HOME/.android" android-signing
+          KEYSTORE="\$HOME/.android/ultimatedisplay-signing.p12"
           STORE_PASS="\${UD_KEYSTORE_PASS:-ultimatedisplay-update-key}"
           KEY_ALIAS="\${UD_KEY_ALIAS:-ultimatedisplay}"
           KEY_PASS="\${UD_KEY_PASS:-\$STORE_PASS}"
 
           if [ -n "\${UD_KEYSTORE_BASE64:-}" ]; then
             echo "\$UD_KEYSTORE_BASE64" | base64 -d > "\$KEYSTORE"
-            echo "Dauerhafter Signatur-Keystore aus GitHub Secret geladen."
-          elif [ -f "\$KEYSTORE" ]; then
-            echo "Stabiler Signatur-Keystore aus Cache wiederhergestellt — direkte Updates aktiv."
+            echo "UD_EXPECTED_SHA256=" >> "\$GITHUB_ENV"
+            echo "Eigener Signatur-Keystore aus GitHub Secret geladen."
           else
-            keytool -genkeypair -noprompt \\
-              -keystore "\$KEYSTORE" \\
-              -storepass "\$STORE_PASS" \\
-              -alias "\$KEY_ALIAS" \\
-              -keypass "\$KEY_PASS" \\
-              -keyalg RSA -keysize 2048 -validity 10000 \\
-              -dname "CN=UltimateDisplay, OU=Android, O=UltimateDisplay, L=Local, ST=Local, C=DE"
-            echo "Neuen stabilen Signatur-Keystore erzeugt (wird für alle künftigen Updates wiederverwendet)."
+            base64 -d android-signing/ultimatedisplay-signing.p12.b64 > "\$KEYSTORE"
+            cp "\$KEYSTORE" android-signing/ultimatedisplay-signing.p12
+            echo "UD_EXPECTED_SHA256=183e44dbba295922d6a9d6aac631ed5ca614a4b147b390d2e8ad1f54efd4e546" >> "\$GITHUB_ENV"
+            echo "Dauerhafter Repo-Signatur-Keystore geladen (100% stabil für direkte App-Updates)."
           fi
+
+          # Sofort prüfen, ob Java 17 den Keystore sauber lesen kann
+          keytool -list -storetype PKCS12 -keystore "\$KEYSTORE" -storepass "\$STORE_PASS" -alias "\$KEY_ALIAS"
 
           echo "UD_KEYSTORE_PATH=\$KEYSTORE" >> "\$GITHUB_ENV"
           echo "UD_KEYSTORE_PASS=\$STORE_PASS" >> "\$GITHUB_ENV"
           echo "UD_KEY_ALIAS=\$KEY_ALIAS" >> "\$GITHUB_ENV"
           echo "UD_KEY_PASS=\$KEY_PASS" >> "\$GITHUB_ENV"
-          keytool -list -keystore "\$KEYSTORE" -storepass "\$STORE_PASS" -alias "\$KEY_ALIAS" | grep -i "SHA-256" || true
 
       - name: Rust Toolchain & Android ARM64 Target einrichten
         uses: dtolnay/rust-toolchain@stable
@@ -687,11 +722,28 @@ jobs:
 
       - name: Host-APK (Pixel 9a) bauen
         working-directory: android-host
-        run: gradle assembleDebug -PudVersionCode=\$((100 + \${{ github.run_number }})) --no-daemon
+        run: gradle assembleDebug -PudVersionCode=\$((200 + \${{ github.run_number }})) --no-daemon
 
       - name: Receiver-APK (OnePlus Pad 3) bauen
         working-directory: android-receiver
-        run: gradle assembleDebug -PudVersionCode=\$((100 + \${{ github.run_number }})) --no-daemon
+        run: gradle assembleDebug -PudVersionCode=\$((200 + \${{ github.run_number }})) --no-daemon
+
+      - name: APK-Signatur & Update-Kompatibilität verbindlich prüfen
+        run: |
+          APKSIGNER="\${ANDROID_HOME}/build-tools/35.0.0/apksigner"
+          for APK in android-host/app/build/outputs/apk/debug/app-debug.apk android-receiver/app/build/outputs/apk/debug/app-debug.apk; do
+            echo "Prüfe Signatur von \$APK:"
+            INFO="\$("\$APKSIGNER" verify --print-certs "\$APK")"
+            echo "\$INFO"
+            if [ -n "\${UD_EXPECTED_SHA256:-}" ]; then
+              ACTUAL="\$(echo "\$INFO" | grep -i 'SHA-256 digest:' | head -n 1 | awk '{print \$NF}' | tr '[:upper:]' '[:lower:]')"
+              if [ "\$ACTUAL" != "\$UD_EXPECTED_SHA256" ]; then
+                echo "FEHLER: Unerwarteter APK-Signatur-Fingerabdruck (\$ACTUAL != \$UD_EXPECTED_SHA256)!"
+                exit 1
+              fi
+            fi
+          done
+          echo "Beide APKs sind identisch und dauerhaft update-kompatibel signiert."
 
       - name: Host-APK (Pixel 9a) als Artifact bereitstellen
         uses: actions/upload-artifact@v4

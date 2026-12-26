@@ -13,6 +13,7 @@ import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.IBinder
+import androidx.core.content.ContextCompat
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -34,16 +35,27 @@ class HostStreamService : Service(), RemoteInputCallback {
     private val daemonWriteLock = Any()
     private val serviceRunning = AtomicBoolean(false)
     private var usbReceiverRegistered = false
+    private var hostUsbBridge: HostUsbHostBridge? = null
+    private val usbHandshakeInProgress = AtomicBoolean(false)
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                ACTION_USB_PERMISSION, UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                ACTION_USB_PERMISSION,
+                UsbManager.ACTION_USB_ACCESSORY_ATTACHED,
+                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
                     attachUsbAccessoryIfPresent()
                 }
-                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
-                    usbAttached = false
-                    updateForegroundNotification()
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED,
+                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                    val usbMgr = getSystemService(USB_SERVICE) as UsbManager
+                    val stillHasAcc = usbMgr.accessoryList?.isNotEmpty() == true
+                    val stillHasAoa = hostUsbBridge?.findAoaDevice() != null
+                    if (!stillHasAcc && !stillHasAoa) {
+                        hostUsbBridge?.stop()
+                        usbAttached = false
+                        updateForegroundNotification()
+                    }
                 }
             }
         }
@@ -70,13 +82,17 @@ class HostStreamService : Service(), RemoteInputCallback {
             callback = this
         )
 
-        // 2. USB-C AOA v2 Hotplug & sofortige Erkennung
+        // 2. Dual-Role USB-C AOA v2 (sowohl Pixel=Host „Dieses Gerät“ als auch Pixel=Accessory!)
+        val usbMgr = getSystemService(USB_SERVICE) as UsbManager
+        hostUsbBridge = HostUsbHostBridge(usbMgr)
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
             addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
+            addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
         }
-        registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
+        ContextCompat.registerReceiver(this, usbReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
         usbReceiverRegistered = true
         attachUsbAccessoryIfPresent()
 
@@ -234,24 +250,82 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     internal fun attachUsbAccessoryIfPresent() {
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
-        val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: run {
-            usbAttached = false
-            updateForegroundNotification()
+
+        // Rolle A: Tablet ist USB-Host, Smartphone (Pixel 9a) ist USB-Accessory
+        val accessory: UsbAccessory? = usbManager.accessoryList?.firstOrNull()
+        if (accessory != null) {
+            if (usbManager.hasPermission(accessory)) {
+                val pfd = usbManager.openAccessory(accessory) ?: return
+                NativeBridge.attachUsbFd(pfd.detachFd())
+                usbAttached = true
+                updateForegroundNotification()
+            } else {
+                val permIntent = PendingIntent.getBroadcast(
+                    this,
+                    303,
+                    Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+                usbManager.requestPermission(accessory, permIntent)
+            }
             return
         }
-        if (usbManager.hasPermission(accessory)) {
-            val pfd = usbManager.openAccessory(accessory) ?: return
-            NativeBridge.attachUsbFd(pfd.detachFd())
-            usbAttached = true
-            updateForegroundNotification()
-        } else {
-            val permIntent = PendingIntent.getBroadcast(
-                this,
-                303,
-                Intent(ACTION_USB_PERMISSION).setPackage(packageName),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-            )
-            usbManager.requestPermission(accessory, permIntent)
+
+        // Rolle B: Smartphone (Pixel 9a) ist selbst das steuernde USB-Host-Gerät („Dieses Gerät“)
+        val bridge = hostUsbBridge ?: return
+        val aoaTablet = bridge.findAoaDevice()
+        if (aoaTablet != null) {
+            if (!usbManager.hasPermission(aoaTablet)) {
+                val permIntent = PendingIntent.getBroadcast(
+                    this,
+                    304,
+                    Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+                usbManager.requestPermission(aoaTablet, permIntent)
+                return
+            }
+            if (bridge.startBridge(aoaTablet) {
+                    usbAttached = false
+                    updateForegroundNotification()
+                }
+            ) {
+                usbAttached = true
+                updateForegroundNotification()
+            }
+            return
+        }
+
+        val tabletDev = bridge.findSwitchableTablet()
+        if (tabletDev != null) {
+            if (!usbManager.hasPermission(tabletDev)) {
+                val permIntent = PendingIntent.getBroadcast(
+                    this,
+                    305,
+                    Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+                )
+                usbManager.requestPermission(tabletDev, permIntent)
+                return
+            }
+            if (usbHandshakeInProgress.compareAndSet(false, true)) {
+                Thread({
+                    try {
+                        if (bridge.switchTabletToAccessoryMode(tabletDev)) {
+                            val deadline = System.currentTimeMillis() + 5000L
+                            while (serviceRunning.get() && System.currentTimeMillis() < deadline) {
+                                Thread.sleep(350L)
+                                if (bridge.findAoaDevice() != null) {
+                                    attachUsbAccessoryIfPresent()
+                                    break
+                                }
+                            }
+                        }
+                    } finally {
+                        usbHandshakeInProgress.set(false)
+                    }
+                }, "ud-host-aoa-switch").apply { isDaemon = true; start() }
+            }
         }
     }
 
@@ -425,6 +499,8 @@ class HostStreamService : Service(), RemoteInputCallback {
             }
             usbReceiverRegistered = false
         }
+        hostUsbBridge?.stop()
+        hostUsbBridge = null
 
         try {
             daemonSocket?.close()

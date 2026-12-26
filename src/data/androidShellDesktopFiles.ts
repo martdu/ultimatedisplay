@@ -687,9 +687,34 @@ object ShellDesktopDaemon {
     private var reusableRowBuf: ByteArray? = null
     private var reusableTightBuf: ByteBuffer? = null
     private var touchDownTimeMs = 0L
+    private var activeTouchPointerId = -1
+    private var touchDownX = 0f
+    private var touchDownY = 0f
+    private var directTouchFailed = AtomicBoolean(false)
+    private var cachedSetDisplayId: java.lang.reflect.Method? = null
+    private var cachedInputObj: Any? = null
+    private var cachedInjectMethod: java.lang.reflect.Method? = null
+    private val inputFallbackExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    private fun enableHiddenApiAccess() {
+        try {
+            val hab = Class.forName("org.lsposed.hiddenapibypass.HiddenApiBypass")
+            hab.getMethod("addHiddenApiExemptions", Array<String>::class.java)
+                .invoke(null, arrayOf(""))
+        } catch (_: Throwable) {
+        }
+        try {
+            val vmCls = Class.forName("dalvik.system.VMRuntime")
+            val runtime = vmCls.getDeclaredMethod("getRuntime").invoke(null)
+            vmCls.getDeclaredMethod("setHiddenApiExemptions", Array<String>::class.java)
+                .invoke(runtime, arrayOf("L"))
+        } catch (_: Throwable) {
+        }
+    }
 
     @JvmStatic
     fun main(args: Array<String>) {
+        enableHiddenApiAccess()
         capWidth = args.getOrNull(0)?.toIntOrNull() ?: ${cfg.width}
         capHeight = args.getOrNull(1)?.toIntOrNull() ?: ${cfg.height}
         capDpi = args.getOrNull(2)?.toIntOrNull() ?: ${cfg.dpi}
@@ -1495,21 +1520,39 @@ object ShellDesktopDaemon {
 
     private fun injectNativeTouch(
         action: Int,
-        @Suppress("UNUSED_PARAMETER") pointerId: Int,
+        pointerId: Int,
         toolType: Int,
         normX: Int,
         normY: Int,
         pressure: Int
     ) {
         if (desktopDisplayId <= 0) return
-        val x = (normX / 65535f) * capWidth
-        val y = (normY / 65535f) * capHeight
+        val x = ((normX / 65535f) * capWidth).coerceIn(0f, (capWidth - 1).coerceAtLeast(1).toFloat())
+        val y = ((normY / 65535f) * capHeight).coerceIn(0f, (capHeight - 1).coerceAtLeast(1).toFloat())
         val now = SystemClock.uptimeMillis()
-        val motionAction = when (action) {
+
+        when (action) {
             0 -> {
+                activeTouchPointerId = pointerId
                 touchDownTimeMs = now
-                MotionEvent.ACTION_DOWN
+                touchDownX = x
+                touchDownY = y
             }
+            1 -> {
+                if (activeTouchPointerId != -1 && pointerId != activeTouchPointerId) return
+                if (touchDownTimeMs == 0L) {
+                    touchDownTimeMs = now
+                    touchDownX = x
+                    touchDownY = y
+                }
+            }
+            2, 3 -> {
+                if (activeTouchPointerId != -1 && pointerId != activeTouchPointerId) return
+            }
+        }
+
+        val motionAction = when (action) {
+            0 -> MotionEvent.ACTION_DOWN
             1 -> MotionEvent.ACTION_MOVE
             2 -> MotionEvent.ACTION_UP
             else -> MotionEvent.ACTION_CANCEL
@@ -1526,10 +1569,11 @@ object ShellDesktopDaemon {
         val coords = arrayOf(MotionEvent.PointerCoords().apply {
             this.x = x
             this.y = y
-            this.pressure = (pressure / 65535f).coerceIn(0.05f, 1f)
+            this.pressure = if (action == 2 || action == 3) 0f else (pressure / 65535f).coerceIn(0.1f, 1f)
             this.size = 1f
         })
         val source = if (toolType == 3) InputDevice.SOURCE_MOUSE else InputDevice.SOURCE_TOUCHSCREEN
+        val buttonState = if (toolType == 3 && action != 2 && action != 3) MotionEvent.BUTTON_PRIMARY else 0
         val ev = MotionEvent.obtain(
             touchDownTimeMs,
             now,
@@ -1538,7 +1582,7 @@ object ShellDesktopDaemon {
             props,
             coords,
             0,
-            if (toolType == 3 && action != 2) MotionEvent.BUTTON_PRIMARY else 0,
+            buttonState,
             1f,
             1f,
             0,
@@ -1546,11 +1590,41 @@ object ShellDesktopDaemon {
             source,
             0
         )
+        var injected = false
         try {
             setEventDisplayId(ev, desktopDisplayId)
-            injectInputEvent(ev)
+            injected = injectInputEvent(ev)
         } finally {
             ev.recycle()
+        }
+
+        // Zuverlässiger System-Shell-Fallback für Android 15/16 falls InputDispatcher direkte Injektion abweist
+        if (!injected) {
+            if (directTouchFailed.compareAndSet(false, true)) {
+                sendStatus("Touch-Fallback (Shell-Input) aktiv für Display #$desktopDisplayId")
+            }
+            if (action == 2) {
+                val targetId = desktopDisplayId
+                val sx = touchDownX.toInt()
+                val sy = touchDownY.toInt()
+                val ex = x.toInt()
+                val ey = y.toInt()
+                val dx = ex - sx
+                val dy = ey - sy
+                val distSq = dx * dx + dy * dy
+                val dur = (now - touchDownTimeMs).coerceIn(80L, 600L)
+                inputFallbackExecutor.execute {
+                    if (distSq < 400) {
+                        execCmd("input -d $targetId tap $ex $ey")
+                    } else {
+                        execCmd("input -d $targetId swipe $sx $sy $ex $ey $dur")
+                    }
+                }
+            }
+        }
+
+        if (action == 2 || action == 3) {
+            activeTouchPointerId = -1
         }
     }
 
@@ -1567,29 +1641,93 @@ object ShellDesktopDaemon {
         val up = KeyEvent(now, now + 20L, KeyEvent.ACTION_UP, keyCode, 0, 0, KeyCharacterMap.VIRTUAL_KEYBOARD, 0, 0, InputDevice.SOURCE_KEYBOARD)
         setEventDisplayId(down, desktopDisplayId)
         setEventDisplayId(up, desktopDisplayId)
-        injectInputEvent(down)
-        injectInputEvent(up)
+        val okDown = injectInputEvent(down)
+        val okUp = injectInputEvent(up)
+        if (!okDown || !okUp) {
+            val targetId = desktopDisplayId
+            inputFallbackExecutor.execute {
+                execCmd("input -d $targetId keyevent $keyCode")
+            }
+        }
     }
 
     private fun setEventDisplayId(event: InputEvent, displayId: Int) {
         try {
-            InputEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
-                .invoke(event, displayId)
+            val m = cachedSetDisplayId ?: run {
+                val found = try {
+                    InputEvent::class.java.getDeclaredMethod("setDisplayId", Int::class.javaPrimitiveType)
+                } catch (_: Throwable) {
+                    event.javaClass.getMethod("setDisplayId", Int::class.javaPrimitiveType)
+                }
+                found.isAccessible = true
+                cachedSetDisplayId = found
+                found
+            }
+            m.invoke(event, displayId)
         } catch (_: Throwable) {
         }
     }
 
-    private fun injectInputEvent(event: InputEvent) {
+    private fun resolveInputInjector(): Pair<Any, java.lang.reflect.Method>? {
+        val existingObj = cachedInputObj
+        val existingMethod = cachedInjectMethod
+        if (existingObj != null && existingMethod != null) {
+            return existingObj to existingMethod
+        }
+
+        // 1. InputManagerGlobal (Android 14–16 Standard)
         try {
-            val imgCls = try {
-                Class.forName("android.hardware.input.InputManagerGlobal")
-            } catch (_: ClassNotFoundException) {
-                Class.forName("android.hardware.input.InputManager")
+            val imgCls = Class.forName("android.hardware.input.InputManagerGlobal")
+            val inst = imgCls.getDeclaredMethod("getInstance").apply { isAccessible = true }.invoke(null)
+            if (inst != null) {
+                val m = imgCls.getDeclaredMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+                cachedInputObj = inst
+                cachedInjectMethod = m
+                return inst to m
             }
-            val instance = imgCls.getMethod("getInstance").invoke(null)
-            val inject = imgCls.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
-            inject.invoke(instance, event, 0)
         } catch (_: Throwable) {
+        }
+
+        // 2. Direkter Binder-Dienst IInputManager über ServiceManager
+        try {
+            val smCls = Class.forName("android.os.ServiceManager")
+            val binder = smCls.getDeclaredMethod("getService", String::class.java).invoke(null, "input")
+            if (binder != null) {
+                val stubCls = Class.forName("android.hardware.input.IInputManager\\$Stub")
+                val iim = stubCls.getDeclaredMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
+                if (iim != null) {
+                    val m = iim.javaClass.getMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                    cachedInputObj = iim
+                    cachedInjectMethod = m
+                    return iim to m
+                }
+            }
+        } catch (_: Throwable) {
+        }
+
+        // 3. Klassischer InputManager Fallback
+        try {
+            val imCls = Class.forName("android.hardware.input.InputManager")
+            val inst = imCls.getDeclaredMethod("getInstance").apply { isAccessible = true }.invoke(null)
+            if (inst != null) {
+                val m = imCls.getDeclaredMethod("injectInputEvent", InputEvent::class.java, Int::class.javaPrimitiveType)
+                    .apply { isAccessible = true }
+                cachedInputObj = inst
+                cachedInjectMethod = m
+                return inst to m
+            }
+        } catch (_: Throwable) {
+        }
+        return null
+    }
+
+    private fun injectInputEvent(event: InputEvent): Boolean {
+        return try {
+            val (inst, method) = resolveInputInjector() ?: return false
+            (method.invoke(inst, event, 0) as? Boolean) == true
+        } catch (_: Throwable) {
+            false
         }
     }
 

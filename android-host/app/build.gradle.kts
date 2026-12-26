@@ -4,10 +4,28 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.0"
 }
 
-val udKeystorePath = System.getenv("UD_KEYSTORE_PATH")
-    ?: "${System.getProperty("user.home")}/.android/ultimatedisplay.jks"
-val udKeystoreFile = file(udKeystorePath)
-val udVersionCodeProp = (findProperty("udVersionCode") as? String)?.toIntOrNull()
+val udKeystoreFile = run {
+    val envPath = System.getenv("UD_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    if (envPath != null && file(envPath).exists()) {
+        file(envPath)
+    } else {
+        val repoP12 = rootProject.file("../android-signing/ultimatedisplay-signing.p12")
+        if (repoP12.exists()) {
+            repoP12
+        } else {
+            val repoB64 = rootProject.file("../android-signing/ultimatedisplay-signing.p12.b64")
+            if (repoB64.exists()) {
+                val outFile = layout.buildDirectory.file("signing/ultimatedisplay-signing.p12").get().asFile
+                outFile.parentFile.mkdirs()
+                outFile.writeBytes(java.util.Base64.getMimeDecoder().decode(repoB64.readText()))
+                outFile
+            } else {
+                file("${System.getProperty("user.home")}/.android/ultimatedisplay-signing.p12")
+            }
+        }
+    }
+}
+val udVersionCodeProp = providers.gradleProperty("udVersionCode").orNull?.toIntOrNull()
 
 android {
     namespace = "dev.ultimatedisplay.host"
@@ -17,38 +35,38 @@ android {
         applicationId = "dev.ultimatedisplay.host"
         minSdk = 31
         targetSdk = 35
-        versionCode = udVersionCodeProp ?: 10
-        versionName = "2.2.0"
+        versionCode = udVersionCodeProp ?: 200
+        versionName = "2.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
-    if (udKeystoreFile.exists()) {
-        signingConfigs {
-            create("stable") {
+    signingConfigs {
+        getByName("debug") {
+            if (udKeystoreFile.exists()) {
                 storeFile = udKeystoreFile
-                storePassword = System.getenv("UD_KEYSTORE_PASS") ?: "ultimatedisplay-update-key"
-                keyAlias = System.getenv("UD_KEY_ALIAS") ?: "ultimatedisplay"
-                keyPassword = System.getenv("UD_KEY_PASS")
-                    ?: System.getenv("UD_KEYSTORE_PASS")
+                storeType = "PKCS12"
+                storePassword = System.getenv("UD_KEYSTORE_PASS")?.ifBlank { null } ?: "ultimatedisplay-update-key"
+                keyAlias = System.getenv("UD_KEY_ALIAS")?.ifBlank { null } ?: "ultimatedisplay"
+                keyPassword = System.getenv("UD_KEY_PASS")?.ifBlank { null }
+                    ?: System.getenv("UD_KEYSTORE_PASS")?.ifBlank { null }
                     ?: "ultimatedisplay-update-key"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
 
     buildTypes {
         getByName("debug") {
-            if (udKeystoreFile.exists()) {
-                signingConfig = signingConfigs.getByName("stable")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
         getByName("release") {
             isMinifyEnabled = false
-            if (udKeystoreFile.exists()) {
-                signingConfig = signingConfigs.getByName("stable")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 

@@ -1151,11 +1151,16 @@ use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, Inp
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static HUB: OnceLock<StreamHub> = OnceLock::new();
+static HOST_CALLBACK: OnceLock<Mutex<Option<GlobalRef>>> = OnceLock::new();
 static FRAME_SEQ: AtomicU32 = AtomicU32::new(1);
 static TOUCH_SEQ: AtomicU32 = AtomicU32::new(1);
 
 static RECEIVER_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> = OnceLock::new();
 static RECEIVER_TASK: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
+
+fn host_callback_slot() -> &'static Mutex<Option<GlobalRef>> {
+    HOST_CALLBACK.get_or_init(|| Mutex::new(None))
+}
 
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -1206,7 +1211,13 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'l
         Err(_) => return 0,
     };
 
-    if HUB.get().is_some() {
+    // Immer den aktiven HostStreamService-Callback aktualisieren (wichtig nach Stop/Neustart!)
+    if let Ok(mut guard) = host_callback_slot().lock() {
+        *guard = Some(cb_ref);
+    }
+
+    if let Some(existing_hub) = HUB.get() {
+        existing_hub.emit_transport_status();
         return 1;
     }
 
@@ -1224,6 +1235,13 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'l
                 return;
             };
             while let Some(cmd) = input_rx.blocking_recv() {
+                let active_cb = host_callback_slot()
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone());
+                let Some(cb_ref) = active_cb else {
+                    continue;
+                };
                 match cmd {
                     InputCommand::Touch(t) => {
                         let _ = thread_env.call_method(
@@ -1293,6 +1311,7 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'l
                     }
                     InputCommand::Key { .. } => {}
                 }
+                let _ = thread_env.exception_clear();
             }
         })
         .expect("spawn touch dispatch thread");

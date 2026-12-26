@@ -59,10 +59,28 @@ android.nonTransitiveRClass=true
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.0"
 }
 
-val udKeystorePath = System.getenv("UD_KEYSTORE_PATH")
-    ?: "\${System.getProperty("user.home")}/.android/ultimatedisplay.jks"
-val udKeystoreFile = file(udKeystorePath)
-val udVersionCodeProp = (findProperty("udVersionCode") as? String)?.toIntOrNull()
+val udKeystoreFile = run {
+    val envPath = System.getenv("UD_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+    if (envPath != null && file(envPath).exists()) {
+        file(envPath)
+    } else {
+        val repoP12 = rootProject.file("../android-signing/ultimatedisplay-signing.p12")
+        if (repoP12.exists()) {
+            repoP12
+        } else {
+            val repoB64 = rootProject.file("../android-signing/ultimatedisplay-signing.p12.b64")
+            if (repoB64.exists()) {
+                val outFile = layout.buildDirectory.file("signing/ultimatedisplay-signing.p12").get().asFile
+                outFile.parentFile.mkdirs()
+                outFile.writeBytes(java.util.Base64.getMimeDecoder().decode(repoB64.readText()))
+                outFile
+            } else {
+                file("\${System.getProperty("user.home")}/.android/ultimatedisplay-signing.p12")
+            }
+        }
+    }
+}
+val udVersionCodeProp = providers.gradleProperty("udVersionCode").orNull?.toIntOrNull()
 
 android {
     namespace = "${pkg}"
@@ -72,38 +90,38 @@ android {
         applicationId = "${pkg}"
         minSdk = 31
         targetSdk = 35
-        versionCode = udVersionCodeProp ?: 10
-        versionName = "2.2.0"
+        versionCode = udVersionCodeProp ?: 200
+        versionName = "2.3.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
     }
 
-    if (udKeystoreFile.exists()) {
-        signingConfigs {
-            create("stable") {
+    signingConfigs {
+        getByName("debug") {
+            if (udKeystoreFile.exists()) {
                 storeFile = udKeystoreFile
-                storePassword = System.getenv("UD_KEYSTORE_PASS") ?: "ultimatedisplay-update-key"
-                keyAlias = System.getenv("UD_KEY_ALIAS") ?: "ultimatedisplay"
-                keyPassword = System.getenv("UD_KEY_PASS")
-                    ?: System.getenv("UD_KEYSTORE_PASS")
+                storeType = "PKCS12"
+                storePassword = System.getenv("UD_KEYSTORE_PASS")?.ifBlank { null } ?: "ultimatedisplay-update-key"
+                keyAlias = System.getenv("UD_KEY_ALIAS")?.ifBlank { null } ?: "ultimatedisplay"
+                keyPassword = System.getenv("UD_KEY_PASS")?.ifBlank { null }
+                    ?: System.getenv("UD_KEYSTORE_PASS")?.ifBlank { null }
                     ?: "ultimatedisplay-update-key"
+                enableV1Signing = true
+                enableV2Signing = true
+                enableV3Signing = true
             }
         }
     }
 
     buildTypes {
         getByName("debug") {
-            if (udKeystoreFile.exists()) {
-                signingConfig = signingConfigs.getByName("stable")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
         getByName("release") {
             isMinifyEnabled = false
-            if (udKeystoreFile.exists()) {
-                signingConfig = signingConfigs.getByName("stable")
-            }
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
@@ -118,6 +136,12 @@ android {
 
     buildFeatures {
         compose = true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
     }
 }
 
@@ -145,6 +169,7 @@ dependencies {
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
+    <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
 
     <application
         android:label="UltimateDisplay Monitor"
@@ -167,6 +192,12 @@ dependencies {
             <meta-data
                 android:name="android.hardware.usb.action.USB_DEVICE_ATTACHED"
                 android:resource="@xml/usb_device_filter" />
+            <intent-filter>
+                <action android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED" />
+            </intent-filter>
+            <meta-data
+                android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
+                android:resource="@xml/usb_accessory_filter" />
         </activity>
     </application>
 </manifest>
@@ -177,7 +208,7 @@ dependencies {
       name: 'usb_device_filter.xml',
       category: 'android-receiver',
       language: 'xml',
-      summary: 'USB-C AOA v2 Gerätefilter für automatische Erkennung des gekoppelten Android-Hosts.',
+      summary: 'USB-C AOA v2 Gerätefilter (wenn Tablet der USB-Host ist).',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <!-- Google AOA v2 Accessory Mode (0x18D1:0x2D00..0x2D05) -->
@@ -187,6 +218,21 @@ dependencies {
     <usb-device vendor-id="6353" product-id="11523" />
     <usb-device vendor-id="6353" product-id="11524" />
     <usb-device vendor-id="6353" product-id="11525" />
+</resources>
+`,
+    },
+    {
+      path: 'android-receiver/app/src/main/res/xml/usb_accessory_filter.xml',
+      name: 'usb_accessory_filter.xml',
+      category: 'android-receiver',
+      language: 'xml',
+      summary: 'USB-C AOA v2 Accessory-Filter (wenn das Smartphone/Pixel 9a das steuernde USB-Gerät ist).',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <usb-accessory
+        manufacturer="UltimateDisplay"
+        model="ExternalMonitor"
+        version="1.0" />
 </resources>
 `,
     },
@@ -344,15 +390,19 @@ class HardwareDecoderSurface(
       name: 'UsbHostAoaManager.kt',
       category: 'android-receiver',
       language: 'kotlin',
-      summary: 'USB-C AOA v2 Handshake + kompletter High-Speed Bulk-Stream-Client (H.264/JPEG + Touch/Config Rückkanal).',
+      summary: 'Dual-Role USB-C AOA v2 Client (funktioniert sowohl mit Smartphone als auch Tablet als steuerndem USB-Gerät).',
       content: `package ${pkg}
 
+import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbEndpoint
 import android.hardware.usb.UsbInterface
 import android.hardware.usb.UsbManager
+import android.os.ParcelFileDescriptor
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.LinkedBlockingQueue
@@ -360,6 +410,157 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
+interface UsbStreamHandle {
+    fun sendTouch(action: Int, pointerId: Int, toolType: Int, normX: Int, normY: Int, pressure: Int)
+    fun sendNav(navCmd: Int)
+    fun sendDisplayConfig(width: Int, height: Int, dpi: Int, fps: Int, quality: Int, bitrateMbps: Int)
+    fun sendKeyframeRequest(mode: Int)
+    fun stop()
+}
+
+internal class UsbFrameAccumulator(private val callback: ReceiverStreamCallback) {
+    private var acc = ByteArray(256 * 1024)
+    private var accLen = 0
+
+    companion object {
+        const val MAGIC_0: Byte = 0x44 // 'D'
+        const val MAGIC_1: Byte = 0x42 // 'B'
+        const val PROTO_VER: Byte = 0x01
+        const val HEADER_LEN = 16
+        const val MAX_CHUNK = 16 * 1024
+
+        const val PKT_DISPLAY_CONFIG = 0x02
+        const val PKT_VIDEO_FRAME = 0x10
+        const val PKT_KEYFRAME_REQ = 0x11
+        const val PKT_JPEG_FRAME = 0x12
+        const val PKT_TOUCH_EVENT = 0x20
+        const val PKT_NAV_ACTION = 0x22
+
+        fun buildHeader(buf: ByteBuffer, seq: Int, packetType: Int, payloadLen: Int) {
+            buf.put(MAGIC_0)
+            buf.put(MAGIC_1)
+            buf.put(PROTO_VER)
+            buf.put(packetType.toByte())
+            buf.putInt(seq)
+            buf.putInt(0)
+            buf.putInt(payloadLen)
+        }
+
+        fun encodeKeyframe(seq: Int, mode: Int): ByteArray {
+            val buf = ByteBuffer.allocate(HEADER_LEN + 1).order(ByteOrder.BIG_ENDIAN)
+            buildHeader(buf, seq, PKT_KEYFRAME_REQ, 1)
+            buf.put(mode.toByte())
+            return buf.array()
+        }
+
+        fun encodeTouch(seq: Int, action: Int, pointerId: Int, toolType: Int, normX: Int, normY: Int, pressure: Int): ByteArray {
+            val buf = ByteBuffer.allocate(HEADER_LEN + 12).order(ByteOrder.BIG_ENDIAN)
+            buildHeader(buf, seq, PKT_TOUCH_EVENT, 12)
+            buf.put(action.toByte())
+            buf.put((pointerId and 0xFF).toByte())
+            buf.put(toolType.toByte())
+            buf.put(1.toByte())
+            buf.putShort(normX.coerceIn(0, 65535).toShort())
+            buf.putShort(normY.coerceIn(0, 65535).toShort())
+            buf.putShort(pressure.coerceIn(0, 65535).toShort())
+            buf.putShort(0)
+            return buf.array()
+        }
+
+        fun encodeNav(seq: Int, navCmd: Int): ByteArray {
+            val buf = ByteBuffer.allocate(HEADER_LEN + 4).order(ByteOrder.BIG_ENDIAN)
+            buildHeader(buf, seq, PKT_NAV_ACTION, 4)
+            buf.put((navCmd and 0xFF).toByte())
+            buf.put(0)
+            buf.putShort(0)
+            return buf.array()
+        }
+
+        fun encodeDisplayConfig(seq: Int, width: Int, height: Int, dpi: Int, fps: Int, quality: Int, bitrateMbps: Int): ByteArray {
+            val buf = ByteBuffer.allocate(HEADER_LEN + 12).order(ByteOrder.BIG_ENDIAN)
+            buildHeader(buf, seq, PKT_DISPLAY_CONFIG, 12)
+            buf.putShort(width.coerceIn(800, 3840).toShort())
+            buf.putShort(height.coerceIn(600, 2400).toShort())
+            buf.putShort(dpi.coerceIn(120, 480).toShort())
+            buf.putShort(fps.coerceIn(30, 120).toShort())
+            buf.put(quality.coerceIn(40, 95).toByte())
+            buf.put(bitrateMbps.coerceIn(4, 50).toByte())
+            buf.putShort(0)
+            return buf.array()
+        }
+    }
+
+    fun feed(chunk: ByteArray, length: Int) {
+        if (length <= 0) return
+        if (accLen + length > acc.size) {
+            val nextSize = maxOf(acc.size * 2, accLen + length + 65536).coerceAtMost(18 * 1024 * 1024)
+            if (accLen + length > nextSize) {
+                accLen = 0
+                return
+            }
+            acc = acc.copyOf(nextSize)
+        }
+        System.arraycopy(chunk, 0, acc, accLen, length)
+        accLen += length
+
+        var offset = 0
+        while (accLen - offset >= HEADER_LEN) {
+            if (acc[offset] != MAGIC_0 || acc[offset + 1] != MAGIC_1 || acc[offset + 2] != PROTO_VER) {
+                offset++
+                continue
+            }
+            val pktType = acc[offset + 3].toInt() and 0xFF
+            val ptsUs = readBeUint32(acc, offset + 8)
+            val payloadLen = readBeInt(acc, offset + 12)
+            if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024) {
+                offset += 2
+                continue
+            }
+            if (accLen - offset < HEADER_LEN + payloadLen) {
+                break
+            }
+
+            val payloadStart = offset + HEADER_LEN
+            if (pktType == PKT_VIDEO_FRAME && payloadLen >= 4) {
+                val flags = acc[payloadStart].toInt() and 0xFF
+                val isKey = (flags and 0x01) != 0
+                val isCsd = (flags and 0x02) != 0
+                val nalLen = payloadLen - 4
+                val nal = ByteArray(nalLen)
+                System.arraycopy(acc, payloadStart + 4, nal, 0, nalLen)
+                callback.onVideoFrame(nal, nalLen, ptsUs, isKey, isCsd)
+            } else if (pktType == PKT_JPEG_FRAME && payloadLen > 0) {
+                val jpg = ByteArray(payloadLen)
+                System.arraycopy(acc, payloadStart, jpg, 0, payloadLen)
+                callback.onJpegFrame(jpg, payloadLen, ptsUs)
+            }
+            offset += HEADER_LEN + payloadLen
+        }
+
+        if (offset > 0) {
+            val remaining = accLen - offset
+            if (remaining > 0) {
+                System.arraycopy(acc, offset, acc, 0, remaining)
+            }
+            accLen = remaining
+        }
+    }
+
+    private fun readBeInt(arr: ByteArray, off: Int): Int {
+        return ((arr[off].toInt() and 0xFF) shl 24) or
+            ((arr[off + 1].toInt() and 0xFF) shl 16) or
+            ((arr[off + 2].toInt() and 0xFF) shl 8) or
+            (arr[off + 3].toInt() and 0xFF)
+    }
+
+    private fun readBeUint32(arr: ByteArray, off: Int): Long {
+        return readBeInt(arr, off).toLong() and 0xFFFF_FFFFL
+    }
+}
+
+/**
+ * Rolle A: Tablet ist USB-Host, Smartphone ist USB-Accessory (Bulk IN/OUT).
+ */
 class UsbAoaStreamSession(
     private val usbManager: UsbManager,
     val device: UsbDevice,
@@ -368,90 +569,22 @@ class UsbAoaStreamSession(
     private val epIn: UsbEndpoint,
     private val epOut: UsbEndpoint,
     private val callback: ReceiverStreamCallback
-) {
+) : UsbStreamHandle {
     private val running = AtomicBoolean(true)
     private val txQueue = LinkedBlockingQueue<ByteArray>(128)
     private val txSeq = AtomicInteger(1)
-
-    companion object {
-        private const val MAGIC_0: Byte = 0x44 // 'D'
-        private const val MAGIC_1: Byte = 0x42 // 'B'
-        private const val PROTO_VER: Byte = 0x01
-        private const val HEADER_LEN = 16
-        private const val MAX_CHUNK = 16 * 1024
-
-        private const val PKT_DISPLAY_CONFIG = 0x02
-        private const val PKT_VIDEO_FRAME = 0x10
-        private const val PKT_KEYFRAME_REQ = 0x11
-        private const val PKT_JPEG_FRAME = 0x12
-        private const val PKT_TOUCH_EVENT = 0x20
-        private const val PKT_NAV_ACTION = 0x22
-    }
 
     fun start() {
         sendKeyframeRequest(1)
 
         Thread({
-            val chunk = ByteArray(MAX_CHUNK)
-            var acc = ByteArray(256 * 1024)
-            var accLen = 0
-
+            val chunk = ByteArray(UsbFrameAccumulator.MAX_CHUNK)
+            val parser = UsbFrameAccumulator(callback)
             try {
                 while (running.get()) {
                     val n = conn.bulkTransfer(epIn, chunk, chunk.size, 250)
                     if (n > 0) {
-                        if (accLen + n > acc.size) {
-                            val nextSize = maxOf(acc.size * 2, accLen + n + 65536).coerceAtMost(18 * 1024 * 1024)
-                            if (accLen + n > nextSize) {
-                                accLen = 0
-                                continue
-                            }
-                            acc = acc.copyOf(nextSize)
-                        }
-                        System.arraycopy(chunk, 0, acc, accLen, n)
-                        accLen += n
-
-                        var offset = 0
-                        while (accLen - offset >= HEADER_LEN) {
-                            if (acc[offset] != MAGIC_0 || acc[offset + 1] != MAGIC_1 || acc[offset + 2] != PROTO_VER) {
-                                offset++
-                                continue
-                            }
-                            val pktType = acc[offset + 3].toInt() and 0xFF
-                            val ptsUs = readBeUint32(acc, offset + 8)
-                            val payloadLen = readBeInt(acc, offset + 12)
-                            if (payloadLen < 0 || payloadLen > 16 * 1024 * 1024) {
-                                offset += 2
-                                continue
-                            }
-                            if (accLen - offset < HEADER_LEN + payloadLen) {
-                                break
-                            }
-
-                            val payloadStart = offset + HEADER_LEN
-                            if (pktType == PKT_VIDEO_FRAME && payloadLen >= 4) {
-                                val flags = acc[payloadStart].toInt() and 0xFF
-                                val isKey = (flags and 0x01) != 0
-                                val isCsd = (flags and 0x02) != 0
-                                val nalLen = payloadLen - 4
-                                val nal = ByteArray(nalLen)
-                                System.arraycopy(acc, payloadStart + 4, nal, 0, nalLen)
-                                callback.onVideoFrame(nal, nalLen, ptsUs, isKey, isCsd)
-                            } else if (pktType == PKT_JPEG_FRAME && payloadLen > 0) {
-                                val jpg = ByteArray(payloadLen)
-                                System.arraycopy(acc, payloadStart, jpg, 0, payloadLen)
-                                callback.onJpegFrame(jpg, payloadLen, ptsUs)
-                            }
-                            offset += HEADER_LEN + payloadLen
-                        }
-
-                        if (offset > 0) {
-                            val remaining = accLen - offset
-                            if (remaining > 0) {
-                                System.arraycopy(acc, offset, acc, 0, remaining)
-                            }
-                            accLen = remaining
-                        }
+                        parser.feed(chunk, n)
                     } else if (n < 0) {
                         if (!usbManager.deviceList.containsKey(device.deviceName)) {
                             break
@@ -462,11 +595,9 @@ class UsbAoaStreamSession(
             } finally {
                 val wasRunning = running.getAndSet(false)
                 closeInternal()
-                if (wasRunning) {
-                    callback.onDisconnected("USB-C getrennt")
-                }
+                if (wasRunning) callback.onDisconnected("USB-C getrennt")
             }
-        }, "ud-usb-rx").apply { isDaemon = true; start() }
+        }, "ud-usb-host-rx").apply { isDaemon = true; start() }
 
         Thread({
             try {
@@ -474,7 +605,7 @@ class UsbAoaStreamSession(
                     val pkt = txQueue.poll(200L, TimeUnit.MILLISECONDS) ?: continue
                     var pos = 0
                     while (pos < pkt.size && running.get()) {
-                        val len = minOf(MAX_CHUNK, pkt.size - pos)
+                        val len = minOf(UsbFrameAccumulator.MAX_CHUNK, pkt.size - pos)
                         val sent = conn.bulkTransfer(epOut, pkt, pos, len, 500)
                         if (sent < 0) {
                             if (!usbManager.deviceList.containsKey(device.deviceName)) {
@@ -487,66 +618,24 @@ class UsbAoaStreamSession(
                 }
             } catch (_: Throwable) {
             }
-        }, "ud-usb-tx").apply { isDaemon = true; start() }
+        }, "ud-usb-host-tx").apply { isDaemon = true; start() }
     }
 
-    fun sendKeyframeRequest(mode: Int) {
-        val buf = ByteBuffer.allocate(HEADER_LEN + 1).order(ByteOrder.BIG_ENDIAN)
-        writeHeader(buf, PKT_KEYFRAME_REQ, 1)
-        buf.put(mode.toByte())
-        enqueue(buf.array())
-    }
+    override fun sendKeyframeRequest(mode: Int) = enqueue(UsbFrameAccumulator.encodeKeyframe(txSeq.getAndIncrement(), mode))
+    override fun sendTouch(action: Int, pointerId: Int, toolType: Int, normX: Int, normY: Int, pressure: Int) =
+        enqueue(UsbFrameAccumulator.encodeTouch(txSeq.getAndIncrement(), action, pointerId, toolType, normX, normY, pressure))
+    override fun sendNav(navCmd: Int) = enqueue(UsbFrameAccumulator.encodeNav(txSeq.getAndIncrement(), navCmd))
+    override fun sendDisplayConfig(width: Int, height: Int, dpi: Int, fps: Int, quality: Int, bitrateMbps: Int) =
+        enqueue(UsbFrameAccumulator.encodeDisplayConfig(txSeq.getAndIncrement(), width, height, dpi, fps, quality, bitrateMbps))
 
-    fun sendTouch(action: Int, pointerId: Int, toolType: Int, normX: Int, normY: Int, pressure: Int) {
-        val buf = ByteBuffer.allocate(HEADER_LEN + 12).order(ByteOrder.BIG_ENDIAN)
-        writeHeader(buf, PKT_TOUCH_EVENT, 12)
-        buf.put(action.toByte())
-        buf.put((pointerId and 0xFF).toByte())
-        buf.put(toolType.toByte())
-        buf.put(1.toByte())
-        buf.putShort(normX.coerceIn(0, 65535).toShort())
-        buf.putShort(normY.coerceIn(0, 65535).toShort())
-        buf.putShort(pressure.coerceIn(0, 65535).toShort())
-        buf.putShort(0)
-        enqueue(buf.array())
-    }
-
-    fun sendNav(navCmd: Int) {
-        val buf = ByteBuffer.allocate(HEADER_LEN + 4).order(ByteOrder.BIG_ENDIAN)
-        writeHeader(buf, PKT_NAV_ACTION, 4)
-        buf.put((navCmd and 0xFF).toByte())
-        buf.put(0)
-        buf.putShort(0)
-        enqueue(buf.array())
-    }
-
-    fun sendDisplayConfig(width: Int, height: Int, dpi: Int, fps: Int, quality: Int, bitrateMbps: Int) {
-        val buf = ByteBuffer.allocate(HEADER_LEN + 12).order(ByteOrder.BIG_ENDIAN)
-        writeHeader(buf, PKT_DISPLAY_CONFIG, 12)
-        buf.putShort(width.coerceIn(800, 3840).toShort())
-        buf.putShort(height.coerceIn(600, 2400).toShort())
-        buf.putShort(dpi.coerceIn(120, 480).toShort())
-        buf.putShort(fps.coerceIn(30, 120).toShort())
-        buf.put(quality.coerceIn(40, 95).toByte())
-        buf.put(bitrateMbps.coerceIn(4, 50).toByte())
-        buf.putShort(0)
-        enqueue(buf.array())
-    }
-
-    fun stop() {
+    override fun stop() {
         running.set(false)
         closeInternal()
     }
 
     private fun closeInternal() {
-        try {
-            conn.releaseInterface(usbInterface)
-        } catch (_: Throwable) {
-        }
-        try {
-            conn.close()
-        } catch (_: Throwable) {
-        }
+        try { conn.releaseInterface(usbInterface) } catch (_: Throwable) {}
+        try { conn.close() } catch (_: Throwable) {}
     }
 
     private fun enqueue(packet: ByteArray) {
@@ -556,26 +645,81 @@ class UsbAoaStreamSession(
             txQueue.offer(packet)
         }
     }
+}
 
-    private fun writeHeader(buf: ByteBuffer, packetType: Int, payloadLen: Int) {
-        buf.put(MAGIC_0)
-        buf.put(MAGIC_1)
-        buf.put(PROTO_VER)
-        buf.put(packetType.toByte())
-        buf.putInt(txSeq.getAndIncrement())
-        buf.putInt(0)
-        buf.putInt(payloadLen)
+/**
+ * Rolle B: Smartphone (Pixel 9a) ist das steuernde USB-Gerät („Dieses Gerät“), Tablet ist USB-Accessory.
+ */
+class UsbAccessoryStreamSession(
+    private val pfd: ParcelFileDescriptor,
+    private val callback: ReceiverStreamCallback
+) : UsbStreamHandle {
+    private val running = AtomicBoolean(true)
+    private val txQueue = LinkedBlockingQueue<ByteArray>(128)
+    private val txSeq = AtomicInteger(1)
+
+    fun start() {
+        sendKeyframeRequest(1)
+
+        Thread({
+            val chunk = ByteArray(UsbFrameAccumulator.MAX_CHUNK)
+            val parser = UsbFrameAccumulator(callback)
+            try {
+                val fis = FileInputStream(pfd.fileDescriptor)
+                while (running.get()) {
+                    val n = fis.read(chunk)
+                    if (n <= 0) break
+                    parser.feed(chunk, n)
+                }
+            } catch (_: Throwable) {
+            } finally {
+                val wasRunning = running.getAndSet(false)
+                closeInternal()
+                if (wasRunning) callback.onDisconnected("USB-C getrennt")
+            }
+        }, "ud-usb-acc-rx").apply { isDaemon = true; start() }
+
+        Thread({
+            try {
+                val fos = FileOutputStream(pfd.fileDescriptor)
+                while (running.get()) {
+                    val pkt = txQueue.poll(200L, TimeUnit.MILLISECONDS) ?: continue
+                    var pos = 0
+                    while (pos < pkt.size && running.get()) {
+                        val len = minOf(UsbFrameAccumulator.MAX_CHUNK, pkt.size - pos)
+                        fos.write(pkt, pos, len)
+                        pos += len
+                    }
+                    fos.flush()
+                }
+            } catch (_: Throwable) {
+                running.set(false)
+            }
+        }, "ud-usb-acc-tx").apply { isDaemon = true; start() }
     }
 
-    private fun readBeInt(arr: ByteArray, off: Int): Int {
-        return ((arr[off].toInt() and 0xFF) shl 24) or
-            ((arr[off + 1].toInt() and 0xFF) shl 16) or
-            ((arr[off + 2].toInt() and 0xFF) shl 8) or
-            (arr[off + 3].toInt() and 0xFF)
+    override fun sendKeyframeRequest(mode: Int) = enqueue(UsbFrameAccumulator.encodeKeyframe(txSeq.getAndIncrement(), mode))
+    override fun sendTouch(action: Int, pointerId: Int, toolType: Int, normX: Int, normY: Int, pressure: Int) =
+        enqueue(UsbFrameAccumulator.encodeTouch(txSeq.getAndIncrement(), action, pointerId, toolType, normX, normY, pressure))
+    override fun sendNav(navCmd: Int) = enqueue(UsbFrameAccumulator.encodeNav(txSeq.getAndIncrement(), navCmd))
+    override fun sendDisplayConfig(width: Int, height: Int, dpi: Int, fps: Int, quality: Int, bitrateMbps: Int) =
+        enqueue(UsbFrameAccumulator.encodeDisplayConfig(txSeq.getAndIncrement(), width, height, dpi, fps, quality, bitrateMbps))
+
+    override fun stop() {
+        running.set(false)
+        closeInternal()
     }
 
-    private fun readBeUint32(arr: ByteArray, off: Int): Long {
-        return readBeInt(arr, off).toLong() and 0xFFFF_FFFFL
+    private fun closeInternal() {
+        try { pfd.close() } catch (_: Throwable) {}
+    }
+
+    private fun enqueue(packet: ByteArray) {
+        if (!running.get()) return
+        if (!txQueue.offer(packet)) {
+            txQueue.poll()
+            txQueue.offer(packet)
+        }
     }
 }
 
@@ -598,6 +742,15 @@ class UsbHostAoaManager(private val usbManager: UsbManager) {
         private const val SERIAL = "DB-PAD3-001"
     }
 
+    fun findAttachedAccessory(): UsbAccessory? {
+        return usbManager.accessoryList?.firstOrNull()
+    }
+
+    fun openAccessoryStream(accessory: UsbAccessory, callback: ReceiverStreamCallback): UsbStreamHandle? {
+        val pfd = usbManager.openAccessory(accessory) ?: return null
+        return UsbAccessoryStreamSession(pfd, callback).also { it.start() }
+    }
+
     fun isAoaAccessoryDevice(device: UsbDevice): Boolean {
         return device.vendorId == GOOGLE_VID && device.productId in AOA_PID_MIN..AOA_PID_MAX
     }
@@ -612,7 +765,7 @@ class UsbHostAoaManager(private val usbManager: UsbManager) {
         }
     }
 
-    fun openBulkStream(device: UsbDevice, callback: ReceiverStreamCallback): UsbAoaStreamSession? {
+    fun openBulkStream(device: UsbDevice, callback: ReceiverStreamCallback): UsbStreamHandle? {
         val conn = usbManager.openDevice(device) ?: return null
         for (i in 0 until device.interfaceCount) {
             val intf = device.getInterface(i)
@@ -712,6 +865,7 @@ class TouchBackchannelView(
 ) : SurfaceView(context) {
 
     var remoteAspectRatio: Float = ${cfg.width}.toFloat() / ${cfg.height}.toFloat()
+    private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val viewW = width.toFloat().coerceAtLeast(1f)
@@ -735,36 +889,54 @@ class TouchBackchannelView(
         }
 
         val masked = event.actionMasked
-        val indices: IntRange = when (masked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN,
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
-                event.actionIndex..event.actionIndex
+        val targetIndex: Int = when (masked) {
+            MotionEvent.ACTION_DOWN -> {
+                activePointerId = event.getPointerId(0)
+                0
             }
-            else -> 0 until event.pointerCount
+            MotionEvent.ACTION_MOVE -> {
+                val idx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId)
+                } else 0
+                if (idx < 0) return true
+                idx
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val idx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) {
+                    event.findPointerIndex(activePointerId).takeIf { it >= 0 } ?: event.actionIndex
+                } else event.actionIndex
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                idx
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val upId = event.getPointerId(event.actionIndex)
+                if (upId != activePointerId) return true
+                activePointerId = MotionEvent.INVALID_POINTER_ID
+                event.actionIndex
+            }
+            else -> return true
         }
 
         val wireAction = when (masked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> 0
+            MotionEvent.ACTION_DOWN -> 0
             MotionEvent.ACTION_MOVE -> 1
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> 2
             else -> 3
         }
 
-        for (i in indices) {
-            val rawX = ((event.getX(i) - offsetX) / contentW).coerceIn(0f, 1f)
-            val rawY = ((event.getY(i) - offsetY) / contentH).coerceIn(0f, 1f)
-            val normX = (rawX * 65535f).toInt()
-            val normY = (rawY * 65535f).toInt()
-            val pressure = (event.getPressure(i).coerceIn(0f, 1f) * 65535f).toInt()
+        val rawX = ((event.getX(targetIndex) - offsetX) / contentW).coerceIn(0f, 1f)
+        val rawY = ((event.getY(targetIndex) - offsetY) / contentH).coerceIn(0f, 1f)
+        val normX = (rawX * 65535f).toInt()
+        val normY = (rawY * 65535f).toInt()
+        val pressure = (event.getPressure(targetIndex).coerceIn(0f, 1f) * 65535f).toInt()
 
-            val toolType = when (event.getToolType(i)) {
-                MotionEvent.TOOL_TYPE_STYLUS -> 2
-                MotionEvent.TOOL_TYPE_MOUSE -> 3
-                else -> 1
-            }
-
-            onTouchPacket(wireAction, event.getPointerId(i), toolType, normX, normY, pressure)
+        val toolType = when (event.getToolType(targetIndex)) {
+            MotionEvent.TOOL_TYPE_STYLUS -> 2
+            MotionEvent.TOOL_TYPE_MOUSE -> 3
+            else -> 1
         }
+
+        onTouchPacket(wireAction, event.getPointerId(targetIndex), toolType, normX, normY, pressure)
         return true
     }
 }
@@ -787,6 +959,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color as AndroidColor
 import android.graphics.Paint
 import android.graphics.RectF
+import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
 import android.net.nsd.NsdManager
@@ -846,7 +1019,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
 
     private lateinit var usbManager: UsbManager
     private lateinit var aoaManager: UsbHostAoaManager
-    private var usbSession: UsbAoaStreamSession? = null
+    private var usbSession: UsbStreamHandle? = null
     private var usbReceiverRegistered = false
     private var nsdManager: NsdManager? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
@@ -873,16 +1046,24 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                UsbManager.ACTION_USB_DEVICE_ATTACHED,
+                UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
                     usbPromptDismissed = false
                     refreshUsbState()
                     if (pendingSwitchToUsb) {
                         attemptUsbSwitch()
+                    } else if (intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED &&
+                        activeTransport == ActiveTransport.NONE
+                    ) {
+                        connectOverUsbC()
                     }
                 }
-                UsbManager.ACTION_USB_DEVICE_DETACHED -> {
+                UsbManager.ACTION_USB_DEVICE_DETACHED,
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
                     refreshUsbState()
-                    if (activeTransport == ActiveTransport.USB_C && aoaManager.findAoaAccessoryDevice() == null) {
+                    val hasAnyUsb = aoaManager.findAttachedAccessory() != null ||
+                        aoaManager.findAoaAccessoryDevice() != null
+                    if (activeTransport == ActiveTransport.USB_C && !hasAnyUsb) {
                         handleUsbDetachedWhileStreaming()
                     }
                 }
@@ -893,9 +1074,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                         attemptUsbSwitch()
                     } else if (!granted && pendingSwitchToUsb) {
                         pendingSwitchToUsb = false
-                        usbCableState = if (aoaManager.findAoaAccessoryDevice() != null) UsbCableState.AOA_READY
-                        else if (aoaManager.findSwitchableAndroidDevice() != null) UsbCableState.PHONE_DETECTED
-                        else UsbCableState.NONE
+                        refreshUsbState()
                         showNotice("USB-Freigabe abgelehnt")
                     }
                 }
@@ -1000,7 +1179,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v\${info.versionName} (Build \${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v2.2.0"
+            "v2.3.1"
         }
 
         usbManager = getSystemService(USB_SERVICE) as UsbManager
@@ -1009,12 +1188,19 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         val usbFilter = IntentFilter().apply {
             addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED)
             addAction(UsbManager.ACTION_USB_DEVICE_DETACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
             addAction(ACTION_USB_PERMISSION)
         }
         ContextCompat.registerReceiver(this, usbReceiver, usbFilter, ContextCompat.RECEIVER_EXPORTED)
         usbReceiverRegistered = true
         refreshUsbState()
         startMdnsDiscovery()
+
+        // Falls das Smartphone beim Start bereits per USB-C (Accessory) verbunden ist -> sofort starten
+        if (aoaManager.findAttachedAccessory() != null) {
+            connectOverUsbC()
+        }
 
         setContent {
             var manualIp by remember { mutableStateOf(savedIp ?: "192.168.178.42") }
@@ -1508,8 +1694,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
     }
 
     private fun refreshUsbState() {
-        val aoaDev = aoaManager.findAoaAccessoryDevice()
-        if (aoaDev != null) {
+        if (aoaManager.findAttachedAccessory() != null || aoaManager.findAoaAccessoryDevice() != null) {
             usbCableState = UsbCableState.AOA_READY
             return
         }
@@ -1561,6 +1746,20 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
     }
 
     private fun attemptUsbSwitch() {
+        // Rolle B: Smartphone (Pixel 9a) ist das steuernde USB-Gerät, Tablet ist USB-Accessory
+        val acc = aoaManager.findAttachedAccessory()
+        if (acc != null) {
+            if (!usbManager.hasPermission(acc)) {
+                requestUsbAccessoryPermission(acc)
+                return
+            }
+            pendingSwitchToUsb = false
+            usbCableState = UsbCableState.AOA_READY
+            startUsbCTransport(accessory = acc, aoaDevice = null)
+            return
+        }
+
+        // Rolle A: Tablet ist USB-Host, Smartphone ist bereits im AOA-Modus
         val aoaDev = aoaManager.findAoaAccessoryDevice()
         if (aoaDev != null) {
             if (!usbManager.hasPermission(aoaDev)) {
@@ -1569,10 +1768,11 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
             }
             pendingSwitchToUsb = false
             usbCableState = UsbCableState.AOA_READY
-            startUsbCTransport(aoaDev)
+            startUsbCTransport(accessory = null, aoaDevice = aoaDev)
             return
         }
 
+        // Rolle A: Tablet ist USB-Host, Smartphone erst per AOA-Handshake umschalten
         val phoneDev = aoaManager.findSwitchableAndroidDevice()
         if (phoneDev == null) {
             pendingSwitchToUsb = false
@@ -1597,12 +1797,10 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                 }
                 return@Thread
             }
-            // Auf Re-Enumeration als AOA Accessory warten (bis 5 Sek., auch wenn ROM keinen Broadcast sendet)
             val deadline = System.currentTimeMillis() + 5000L
             while (pendingSwitchToUsb && System.currentTimeMillis() < deadline) {
                 Thread.sleep(350L)
-                val ready = aoaManager.findAoaAccessoryDevice()
-                if (ready != null) {
+                if (aoaManager.findAttachedAccessory() != null || aoaManager.findAoaAccessoryDevice() != null) {
                     runOnUiThread {
                         if (pendingSwitchToUsb) {
                             attemptUsbSwitch()
@@ -1631,7 +1829,17 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         usbManager.requestPermission(device, pi)
     }
 
-    private fun startUsbCTransport(aoaDevice: UsbDevice) {
+    private fun requestUsbAccessoryPermission(accessory: UsbAccessory) {
+        val pi = PendingIntent.getBroadcast(
+            this,
+            405,
+            Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        )
+        usbManager.requestPermission(accessory, pi)
+    }
+
+    private fun startUsbCTransport(accessory: UsbAccessory?, aoaDevice: UsbDevice?) {
         val wasAlreadyStreaming = (activeTransport != ActiveTransport.NONE && surfaceHolderRef != null)
         stopAllTransportStreams()
         resetDecoderForTransportSwitch()
@@ -1640,7 +1848,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         streamModeLabel = "Verbinde über USB-C…"
         statusMessage = "Verbunden über USB-C"
         if (wasAlreadyStreaming) {
-            openUsbSessionInternal(aoaDevice)
+            openUsbSessionInternal(accessory, aoaDevice)
             showNotice("Auf USB-C gewechselt")
         }
     }
@@ -1652,13 +1860,18 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                 startLanStreamInternal(ip, activeHostPort)
             }
             ActiveTransport.USB_C -> {
+                val acc = aoaManager.findAttachedAccessory()
+                if (acc != null && usbManager.hasPermission(acc)) {
+                    openUsbSessionInternal(acc, null)
+                    return
+                }
                 val aoa = aoaManager.findAoaAccessoryDevice()
                 if (aoa != null && usbManager.hasPermission(aoa)) {
-                    openUsbSessionInternal(aoa)
-                } else {
-                    pendingSwitchToUsb = true
-                    attemptUsbSwitch()
+                    openUsbSessionInternal(null, aoa)
+                    return
                 }
+                pendingSwitchToUsb = true
+                attemptUsbSwitch()
             }
             ActiveTransport.NONE -> Unit
         }
@@ -1683,11 +1896,15 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         }, 350L)
     }
 
-    private fun openUsbSessionInternal(aoaDevice: UsbDevice) {
+    private fun openUsbSessionInternal(accessory: UsbAccessory?, aoaDevice: UsbDevice?) {
         hasFirstFrame.set(false)
         streamFrames = 0L
         streamModeLabel = "USB-C Stream startet…"
-        val session = aoaManager.openBulkStream(aoaDevice, this)
+        val session = when {
+            accessory != null -> aoaManager.openAccessoryStream(accessory, this)
+            aoaDevice != null -> aoaManager.openBulkStream(aoaDevice, this)
+            else -> null
+        }
         if (session == null) {
             showNotice("USB-C Port konnte nicht geöffnet werden")
             handleUsbDetachedWhileStreaming()

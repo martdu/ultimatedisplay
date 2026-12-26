@@ -69,7 +69,7 @@ class MainActivity : ComponentActivity() {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v${info.versionName} (Build ${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v2.2.0"
+            "v2.3.1"
         }
 
         setContent {
@@ -299,7 +299,7 @@ class MainActivity : ComponentActivity() {
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = "Integrierte Desktop-Freigabe (ohne Shizuku, ohne Root)",
+                                    text = "Einmalige lokale Freigabe (nur für Android-Desktop-Rechte — ohne Shizuku & ohne Root)",
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
@@ -308,7 +308,7 @@ class MainActivity : ComponentActivity() {
                                     color = MaterialTheme.colorScheme.primary
                                 )
                                 Text(
-                                    text = "Einmalig koppeln: Tippe unten auf „Kopplung starten“, aktiviere in den Entwickleroptionen „WLAN-Debugging“ → „Gerät mit Pairing-Code koppeln“, ziehe die Benachrichtigungsleiste herunter und gib den 6-stelligen Code direkt in der UltimateDisplay-Meldung ein.",
+                                    text = "Android erlaubt den echten Desktop-Modus ohne PC nur nach einmaliger lokaler Kopplung auf diesem Handy (127.0.0.1). Der eigentliche Bild- & Touch-Stream läuft anschließend direkt per USB-C (in beide Richtungen — auch mit dem Pixel als steuerndem Gerät) oder über WLAN.",
                                     style = MaterialTheme.typography.bodySmall
                                 )
 
