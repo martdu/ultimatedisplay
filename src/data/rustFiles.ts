@@ -708,15 +708,33 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
     let Ok(n) = stream.peek(&mut peek_buf).await else {
         return;
     };
+    if n == 0 {
+        return;
+    }
     let head = String::from_utf8_lossy(&peek_buf[..n]);
 
     if !head.to_ascii_lowercase().contains("upgrade: websocket") {
+        // Eingehende HTTP-Header vollständig aus dem Kernel-Puffer lesen, damit TCP kein RST sendet!
+        let mut req_buf = vec![0u8; n.max(1)];
+        let _ = stream.read(&mut req_buf).await;
+
+        if head.starts_with("GET /favicon.ico") {
+            let _ = stream
+                .write_all(b"HTTP/1.1 204 No Content\\r\\nConnection: close\\r\\n\\r\\n")
+                .await;
+            let _ = stream.flush().await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+
         let response = format!(
             "HTTP/1.1 200 OK\\r\\nContent-Type: text/html; charset=utf-8\\r\\nContent-Length: {}\\r\\nCache-Control: no-store\\r\\nConnection: close\\r\\n\\r\\n{}",
             EMBEDDED_WEB_CLIENT.len(),
             EMBEDDED_WEB_CLIENT
         );
         let _ = stream.write_all(response.as_bytes()).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
         return;
     }
 

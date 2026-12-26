@@ -637,6 +637,8 @@ object ShellDesktopDaemon {
 
     private val running = AtomicBoolean(true)
     private val jpegMode = AtomicBoolean(false)
+    private val framesSent = AtomicBoolean(false)
+    private val fallbackActive = AtomicBoolean(false)
     private val writeLock = Any()
 
     private var outStream: DataOutputStream? = null
@@ -713,9 +715,26 @@ object ShellDesktopDaemon {
             val mirrorStarted = startMirrorCapture(desktopDisplayId, encoderHandler, jpegHandler)
             if (mirrorStarted) {
                 sendStatus("Desktop-Stream aktiv (Display #\${desktopDisplayId}, H.264/JPEG)")
+                // Watchdog: Falls Android 15/16 auf dem Mirror-Display nach 2,5s kein Frame liefert,
+                // automatisch auf direkten 64-Bit-SurfaceFlinger-Capture umschalten.
+                jpegHandler.postDelayed({
+                    if (running.get() && !framesSent.get() && fallbackActive.compareAndSet(false, true)) {
+                        sendStatus("Mirror liefert 0 Frames — schalte auf direkten SF-Capture um…")
+                        try {
+                            mirrorVirtualDisplay?.release()
+                            mirrorVirtualDisplay = null
+                        } catch (_: Throwable) {
+                        }
+                        Thread({ runScreencapFallbackLoop(desktopDisplayId) }, "ud-sf-fallback").apply {
+                            isDaemon = true
+                            start()
+                        }
+                    }
+                }, 2500L)
                 Looper.loop()
             } else {
-                // Garantierter Notfall-Fallback via screencap -d <displayId> (funktioniert auf JEDEM Android 15/16)
+                // Garantierter Notfall-Fallback via screencap -d <sfId> (funktioniert auf JEDEM Android 15/16)
+                fallbackActive.set(true)
                 sendStatus("Nutze direkten Display-#\${desktopDisplayId} Frame-Capture…")
                 runScreencapFallbackLoop(desktopDisplayId)
             }
@@ -736,20 +755,23 @@ object ShellDesktopDaemon {
         encoderHandler: Handler,
         jpegHandler: Handler
     ): Boolean {
-        val surface = try {
-            val mc = createEncoder(encoderHandler)
-            codec = mc
-            mc.createInputSurface().also { encoderSurface = it }
-        } catch (e: Throwable) {
-            jpegMode.set(true)
+        val initialSurface = if (jpegMode.get()) {
             ensureImageReader(jpegHandler).surface
+        } else {
+            try {
+                val mc = createEncoder(encoderHandler)
+                codec = mc
+                mc.createInputSurface().also { encoderSurface = it }
+            } catch (_: Throwable) {
+                jpegMode.set(true)
+                ensureImageReader(jpegHandler).surface
+            }
         }
 
-        // Methode A: Android 14/15/16 VirtualDisplayConfig.Builder.setDisplayIdToMirror(targetDisplayId)
-        val vd = createMirrorVirtualDisplay(targetDisplayId, surface)
+        val vd = createMirrorVirtualDisplay(targetDisplayId, initialSurface)
         if (vd != null) {
             mirrorVirtualDisplay = vd
-            if (jpegMode.get()) {
+            if (jpegMode.get() && initialSurface !== imageReader?.surface) {
                 val ir = ensureImageReader(jpegHandler)
                 vd.surface = ir.surface
                 try {
@@ -757,6 +779,13 @@ object ShellDesktopDaemon {
                 } catch (_: Throwable) {
                 }
             }
+            // Nach 400ms einen Resize-Impuls senden, damit SurfaceFlinger sofort ein Frame liefert
+            jpegHandler.postDelayed({
+                try {
+                    mirrorVirtualDisplay?.resize(capWidth, capHeight, capDpi)
+                } catch (_: Throwable) {
+                }
+            }, 400L)
             return true
         }
 
@@ -764,6 +793,36 @@ object ShellDesktopDaemon {
     }
 
     private fun createMirrorVirtualDisplay(targetDisplayId: Int, surface: Surface): VirtualDisplay? {
+        // Methode A (scrcpy v3.1 / Android 14-16): DisplayManager.createVirtualDisplay(name, w, h, displayIdToMirror, surface)
+        try {
+            val dmCls = DisplayManager::class.java
+            val staticCreate = dmCls.getDeclaredMethod(
+                "createVirtualDisplay",
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Surface::class.java
+            )
+            staticCreate.isAccessible = true
+            val res = staticCreate.invoke(
+                null,
+                "UltimateDisplay-Mirror",
+                capWidth,
+                capHeight,
+                targetDisplayId,
+                surface
+            )
+            if (res is VirtualDisplay) {
+                sendStatus("Mirror aktiv via DisplayManager (Display #$targetDisplayId)")
+                return res
+            }
+        } catch (t: Throwable) {
+            val cause = t.cause ?: t
+            sendStatus("DisplayManager-Mirror: \${cause.javaClass.simpleName}: \${cause.message}")
+        }
+
+        // Methode B: VirtualDisplayConfig.Builder.setDisplayIdToMirror + DisplayManagerGlobal
         return try {
             val builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig\\$Builder")
             val ctor = builderCls.getConstructor(
@@ -776,14 +835,8 @@ object ShellDesktopDaemon {
             builderCls.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
             builderCls.getMethod("setFlags", Int::class.javaPrimitiveType)
                 .invoke(builder, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR)
-
-            // Wichtig: Ziel-Display (Android Desktop Display #2) spiegeln statt Display #0!
-            try {
-                builderCls.getMethod("setDisplayIdToMirror", Int::class.javaPrimitiveType)
-                    .invoke(builder, targetDisplayId)
-            } catch (_: NoSuchMethodException) {
-                return null
-            }
+            builderCls.getMethod("setDisplayIdToMirror", Int::class.javaPrimitiveType)
+                .invoke(builder, targetDisplayId)
 
             val config = builderCls.getMethod("build").invoke(builder)
             val dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal")
@@ -794,8 +847,7 @@ object ShellDesktopDaemon {
             for (m in dmgCls.declaredMethods) {
                 if (m.name != "createVirtualDisplay") continue
                 val p = m.parameterTypes
-                val cfgIdx = p.indexOf(configCls)
-                if (cfgIdx < 0) continue
+                if (!p.contains(configCls)) continue
                 m.isAccessible = true
                 val args = arrayOfNulls<Any>(p.size)
                 for (i in p.indices) {
@@ -806,11 +858,15 @@ object ShellDesktopDaemon {
                     }
                 }
                 val res = m.invoke(dmg, *args)
-                if (res is VirtualDisplay) return res
+                if (res is VirtualDisplay) {
+                    sendStatus("Mirror aktiv via DisplayManagerGlobal (Display #$targetDisplayId)")
+                    return res
+                }
             }
             null
         } catch (t: Throwable) {
-            sendStatus("Mirror-API Hinweis: \${t.javaClass.simpleName}: \${t.message}")
+            val cause = t.cause ?: t
+            sendStatus("Mirror-Fallback: \${cause.javaClass.simpleName}: \${cause.message}")
             null
         }
     }
@@ -947,14 +1003,29 @@ object ShellDesktopDaemon {
         return reader
     }
 
+    private fun resolveSurfaceFlingerSecondaryId(logicalDisplayId: Int): String {
+        try {
+            val proc = ProcessBuilder("dumpsys", "SurfaceFlinger", "--display-id").start()
+            val out = proc.inputStream.bufferedReader().readText()
+            proc.waitFor()
+            val ids = Regex("""Display\\s+(\\d+)""").findAll(out).map { it.groupValues[1] }.toList()
+            // Das erste Display ist das interne Smartphone-Display; das letzte ist das neue Overlay-Display
+            if (ids.size >= 2) return ids.last()
+        } catch (_: Throwable) {
+        }
+        return logicalDisplayId.toString()
+    }
+
     private fun runScreencapFallbackLoop(targetDisplayId: Int) {
         val baos = ByteArrayOutputStream(128 * 1024)
+        val sfId = resolveSurfaceFlingerSecondaryId(targetDisplayId)
+        sendStatus("Direkt-Capture aktiv (SF-Display $sfId)")
         while (running.get()) {
             try {
-                val proc = ProcessBuilder("screencap", "-d", targetDisplayId.toString(), "-p").start()
+                val proc = ProcessBuilder("screencap", "-d", sfId, "-p").start()
                 val pngBytes = proc.inputStream.readBytes()
                 proc.waitFor()
-                if (pngBytes.isNotEmpty()) {
+                if (pngBytes.size > 128) {
                     val bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
                     if (bmp != null) {
                         val targetW = bmp.width.coerceAtMost(1280)
@@ -970,6 +1041,8 @@ object ShellDesktopDaemon {
                         if (scaled !== bmp) scaled.recycle()
                         bmp.recycle()
                     }
+                } else {
+                    Thread.sleep(200L)
                 }
             } catch (_: Throwable) {
                 Thread.sleep(250L)
@@ -1004,12 +1077,14 @@ object ShellDesktopDaemon {
                         val vd = mirrorVirtualDisplay
                         if (vd != null) {
                             jpgHandler.post {
-                                if (enabled) {
-                                    vd.surface = ensureImageReader(jpgHandler).surface
-                                } else {
-                                    encoderSurface?.let { vd.surface = it }
-                                }
                                 try {
+                                    // Surface kurz lösen & neu binden, damit SurfaceFlinger sofort ein frisches Frame pusht
+                                    vd.surface = null
+                                    if (enabled) {
+                                        vd.surface = ensureImageReader(jpgHandler).surface
+                                    } else {
+                                        encoderSurface?.let { vd.surface = it }
+                                    }
                                     vd.resize(capWidth, capHeight, capDpi)
                                 } catch (_: Throwable) {
                                 }
@@ -1169,6 +1244,7 @@ object ShellDesktopDaemon {
     }
 
     private fun sendH264Frame(flags: Int, ptsUs: Long, bytes: ByteArray) {
+        framesSent.set(true)
         synchronized(writeLock) {
             val out = outStream ?: return
             out.writeByte(FRAME_H264)
@@ -1182,6 +1258,7 @@ object ShellDesktopDaemon {
     }
 
     private fun sendJpegFrame(ptsUs: Long, bytes: ByteArray) {
+        framesSent.set(true)
         synchronized(writeLock) {
             val out = outStream ?: return
             out.writeByte(FRAME_JPEG)
