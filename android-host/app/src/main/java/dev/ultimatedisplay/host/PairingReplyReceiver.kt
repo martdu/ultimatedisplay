@@ -154,7 +154,9 @@ class PairingReplyReceiver : BroadcastReceiver() {
                     return@Thread
                 }
 
-                val res = LocalAdbManager.getInstance(context).pairLocal(context, port, code)
+                val res = runCatching {
+                    LocalAdbManager.getInstance(context).pairLocal(context, port, code).getOrThrow()
+                }
                 if (res.isSuccess) {
                     PairingNotificationHelper.stopPairingSearch()
                     PairingNotificationHelper.lastPairingStatus = "Erfolgreich gekoppelt! Bereit für Android-Desktop."
@@ -164,7 +166,8 @@ class PairingReplyReceiver : BroadcastReceiver() {
                         "Zurück zur App wechseln und „Echten Android-Desktop starten“ tippen."
                     )
                 } else {
-                    val err = res.exceptionOrNull()?.message ?: "Unbekannter Fehler"
+                    val e = res.exceptionOrNull()
+                    val err = "${e?.javaClass?.simpleName}: ${e?.message ?: "Unbekannter Fehler"}"
                     PairingNotificationHelper.lastPairingStatus = "Kopplung fehlgeschlagen: $err"
                     PairingNotificationHelper.showReplyNotification(
                         context,

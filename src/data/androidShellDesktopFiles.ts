@@ -28,24 +28,107 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
 import io.github.muntashirakon.adb.AdbStream
-import org.bouncycastle.asn1.x500.X500Name
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+import org.lsposed.hiddenapibypass.HiddenApiBypass
 import java.io.BufferedReader
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
 import java.math.BigInteger
 import java.security.KeyFactory
+import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.Signature
 import java.security.cert.Certificate
 import java.security.cert.CertificateFactory
 import java.security.spec.PKCS8EncodedKeySpec
-import java.util.Date
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+
+/**
+ * Minimaler, 100% abhängigkeitsfreier X.509-v3-Zertifikats-Generator (reines ASN.1 DER + Android JDK).
+ * Vermeidet sämtliche BouncyCastle-Provider-Konflikte auf Android 14–16.
+ */
+private object SimpleX509CertBuilder {
+    private val SHA256_WITH_RSA_ALG_ID = byteArrayOf(
+        0x30, 0x0D,
+        0x06, 0x09, 0x2A, 0x86.toByte(), 0x48, 0x86.toByte(), 0xF7.toByte(), 0x0D, 0x01, 0x01, 0x0B,
+        0x05, 0x00
+    )
+
+    fun generateSelfSigned(pair: KeyPair, cn: String = "UltimateDisplay"): Certificate {
+        val version = byteArrayOf(0xA0.toByte(), 0x03, 0x02, 0x01, 0x02) // [0] EXPLICIT INTEGER 2 (v3)
+        val serialBytes = BigInteger(63, SecureRandom()).add(BigInteger.ONE).toByteArray()
+        val serial = derTlv(0x02, serialBytes)
+
+        val cnOid = byteArrayOf(0x06, 0x03, 0x55, 0x04, 0x03) // 2.5.4.3 (commonName)
+        val cnVal = derTlv(0x0C, cn.toByteArray(Charsets.UTF_8))
+        val atv = derTlv(0x30, cnOid + cnVal)
+        val rdn = derTlv(0x31, atv)
+        val name = derTlv(0x30, rdn)
+
+        val notBefore = derTlv(0x17, "240101000000Z".toByteArray(Charsets.US_ASCII))
+        val notAfter = derTlv(0x17, "450101000000Z".toByteArray(Charsets.US_ASCII))
+        val validity = derTlv(0x30, notBefore + notAfter)
+
+        val spki = pair.public.encoded
+
+        val tbsContent = ByteArrayOutputStream().apply {
+            write(version)
+            write(serial)
+            write(SHA256_WITH_RSA_ALG_ID)
+            write(name)
+            write(validity)
+            write(name)
+            write(spki)
+        }.toByteArray()
+        val tbsDer = derTlv(0x30, tbsContent)
+
+        val sig = Signature.getInstance("SHA256withRSA").apply {
+            initSign(pair.private)
+            update(tbsDer)
+        }.sign()
+        val sigBitString = derTlv(0x03, byteArrayOf(0x00) + sig)
+
+        val certContent = ByteArrayOutputStream().apply {
+            write(tbsDer)
+            write(SHA256_WITH_RSA_ALG_ID)
+            write(sigBitString)
+        }.toByteArray()
+        val certDer = derTlv(0x30, certContent)
+
+        return CertificateFactory.getInstance("X.509")
+            .generateCertificate(ByteArrayInputStream(certDer))
+    }
+
+    private fun derTlv(tag: Int, value: ByteArray): ByteArray {
+        val out = ByteArrayOutputStream(value.size + 6)
+        out.write(tag)
+        val len = value.size
+        when {
+            len < 0x80 -> out.write(len)
+            len <= 0xFF -> {
+                out.write(0x81)
+                out.write(len)
+            }
+            len <= 0xFFFF -> {
+                out.write(0x82)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+            else -> {
+                out.write(0x83)
+                out.write((len shr 16) and 0xFF)
+                out.write((len shr 8) and 0xFF)
+                out.write(len and 0xFF)
+            }
+        }
+        out.write(value)
+        return out.toByteArray()
+    }
+}
 
 /**
  * Integrierte Shizuku-freie WLAN-Debugging-Engine direkt in UltimateDisplay.
@@ -63,6 +146,12 @@ class LocalAdbManager private constructor(appContext: Context) : AbsAdbConnectio
     private var activeDaemonStream: AdbStream? = null
 
     init {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                HiddenApiBypass.addHiddenApiExemptions("")
+            }
+        } catch (_: Throwable) {
+        }
         setApi(Build.VERSION.SDK_INT)
         val (key, cert) = loadOrGenerateCredentials()
         mPrivateKey = key
@@ -93,32 +182,11 @@ class LocalAdbManager private constructor(appContext: Context) : AbsAdbConnectio
         val kpg = KeyPairGenerator.getInstance("RSA")
         kpg.initialize(2048, SecureRandom())
         val pair = kpg.generateKeyPair()
-
-        val now = System.currentTimeMillis()
-        val notBefore = Date(now - 86_400_000L)
-        val notAfter = Date(now + 10L * 365L * 86_400_000L)
-        val subject = X500Name("CN=UltimateDisplay")
-        val serial = BigInteger(64, SecureRandom()).abs()
-
-        val certBuilder = JcaX509v3CertificateBuilder(
-            subject,
-            serial,
-            notBefore,
-            notAfter,
-            subject,
-            pair.public
-        )
-        val signer = JcaContentSignerBuilder("SHA256withRSA").build(pair.private)
-        val cert = JcaX509CertificateConverter().getCertificate(certBuilder.build(signer))
+        val cert = SimpleX509CertBuilder.generateSelfSigned(pair, "UltimateDisplay")
 
         privateKeyFile.writeBytes(pair.private.encoded)
         certFile.writeBytes(cert.encoded)
         return pair.private to cert
-    }
-
-    fun hasPairedBefore(context: Context): Boolean {
-        return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_PAIRED, false)
     }
 
     private fun markPaired(context: Context) {
@@ -240,6 +308,11 @@ class LocalAdbManager private constructor(appContext: Context) : AbsAdbConnectio
 
         @Volatile
         private var INSTANCE: LocalAdbManager? = null
+
+        fun hasPairedBefore(context: Context): Boolean {
+            return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_PAIRED, false)
+        }
 
         fun getInstance(context: Context): LocalAdbManager {
             return INSTANCE ?: synchronized(this) {
@@ -451,7 +524,9 @@ class PairingReplyReceiver : BroadcastReceiver() {
                     return@Thread
                 }
 
-                val res = LocalAdbManager.getInstance(context).pairLocal(context, port, code)
+                val res = runCatching {
+                    LocalAdbManager.getInstance(context).pairLocal(context, port, code).getOrThrow()
+                }
                 if (res.isSuccess) {
                     PairingNotificationHelper.stopPairingSearch()
                     PairingNotificationHelper.lastPairingStatus = "Erfolgreich gekoppelt! Bereit für Android-Desktop."
@@ -461,7 +536,8 @@ class PairingReplyReceiver : BroadcastReceiver() {
                         "Zurück zur App wechseln und „Echten Android-Desktop starten“ tippen."
                     )
                 } else {
-                    val err = res.exceptionOrNull()?.message ?: "Unbekannter Fehler"
+                    val e = res.exceptionOrNull()
+                    val err = "\${e?.javaClass?.simpleName}: \${e?.message ?: "Unbekannter Fehler"}"
                     PairingNotificationHelper.lastPairingStatus = "Kopplung fehlgeschlagen: $err"
                     PairingNotificationHelper.showReplyNotification(
                         context,

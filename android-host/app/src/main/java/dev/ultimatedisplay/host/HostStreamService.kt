@@ -79,19 +79,23 @@ class HostStreamService : Service(), RemoteInputCallback {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val manualPort = intent?.getIntExtra("manual_connect_port", -1)?.takeIf { it > 0 }
         Thread({
-            val adb = LocalAdbManager.getInstance(applicationContext)
-            val res = adb.launchShellDesktopDaemon(
-                context = applicationContext,
-                width = 1920,
-                height = 1200,
-                dpi = 240,
-                ipcPort = IPC_PORT,
-                manualConnectPort = manualPort
-            ) { line ->
-                desktopStatus = line
-            }
-            if (res.isFailure) {
-                desktopStatus = "Fehler: ${res.exceptionOrNull()?.message ?: "WLAN-Debugging nicht verbunden"}"
+            try {
+                val adb = LocalAdbManager.getInstance(applicationContext)
+                val res = adb.launchShellDesktopDaemon(
+                    context = applicationContext,
+                    width = 1920,
+                    height = 1200,
+                    dpi = 240,
+                    ipcPort = IPC_PORT,
+                    manualConnectPort = manualPort
+                ) { line ->
+                    desktopStatus = line
+                }
+                if (res.isFailure) {
+                    desktopStatus = "Fehler: ${res.exceptionOrNull()?.message ?: "WLAN-Debugging nicht verbunden"}"
+                }
+            } catch (t: Throwable) {
+                desktopStatus = "Startfehler: ${t.javaClass.simpleName}: ${t.message}"
             }
         }, "ud-daemon-launcher").start()
         return START_STICKY
@@ -307,7 +311,10 @@ class HostStreamService : Service(), RemoteInputCallback {
         }
 
         Thread({
-            LocalAdbManager.getInstance(applicationContext).stopDaemon()
+            try {
+                LocalAdbManager.getInstance(applicationContext).stopDaemon()
+            } catch (_: Throwable) {
+            }
         }, "ud-daemon-stop").start()
 
         super.onDestroy()

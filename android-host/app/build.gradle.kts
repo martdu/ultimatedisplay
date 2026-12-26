@@ -12,8 +12,8 @@ android {
         applicationId = "dev.ultimatedisplay.host"
         minSdk = 31
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.0.0"
+        versionCode = 6
+        versionName = "2.0.1"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -37,12 +37,6 @@ android {
         jniLibs {
             useLegacyPackaging = false
         }
-        resources {
-            excludes += listOf(
-                "META-INF/BCKEY.*",
-                "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
-            )
-        }
     }
 }
 
@@ -57,6 +51,5 @@ dependencies {
     // Integriertes lokales WLAN-Debugging (ersetzt Shizuku vollständig)
     implementation("com.github.MuntashirAkon:libadb-android:3.1.1")
     implementation("org.conscrypt:conscrypt-android:2.5.3")
-    implementation("org.bouncycastle:bcprov-jdk15to18:1.78.1")
-    implementation("org.bouncycastle:bcpkix-jdk15to18:1.78.1")
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:4.3")
 }

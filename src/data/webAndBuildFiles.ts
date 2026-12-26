@@ -38,7 +38,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
 <body>
   <header>
     <div class="meta">
-      <strong>UltimateDisplay v2.0.0</strong>
+      <strong>UltimateDisplay v2.0.1</strong>
       <span id="status">Verbinde…</span>
       <span id="mode" style="color:#60a5fa;font-family:monospace;"></span>
       <span id="fps" style="color:#94a3b8;font-family:monospace;">0 FPS</span>
@@ -55,7 +55,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
     <canvas id="screen" width="${cfg.width}" height="${cfg.height}"></canvas>
     <div id="waiting">
       <div id="waitTitle" style="font-size:16px;font-weight:600;">Warte auf Android-Desktop vom Smartphone…</div>
-      <small id="waitHint">Öffne UltimateDisplay Host (v2.0.0) auf dem Smartphone, kopple einmalig WLAN-Debugging und tippe auf „Echten Android-Desktop starten“.</small>
+      <small id="waitHint">Öffne UltimateDisplay Host (v2.0.1) auf dem Smartphone, kopple einmalig WLAN-Debugging und tippe auf „Echten Android-Desktop starten“.</small>
     </div>
   </main>
 

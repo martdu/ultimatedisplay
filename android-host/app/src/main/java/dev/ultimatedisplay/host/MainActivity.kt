@@ -43,16 +43,29 @@ class MainActivity : ComponentActivity() {
             notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
 
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            try {
+                getSharedPreferences("ud_crash", MODE_PRIVATE).edit()
+                    .putString("last_crash", "${throwable.javaClass.simpleName}: ${throwable.message}")
+                    .commit()
+            } catch (_: Throwable) {
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
+
+        val lastCrash = getSharedPreferences("ud_crash", MODE_PRIVATE)
+            .getString("last_crash", "") ?: ""
+
         val versionLabel = try {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v${info.versionName} (Build ${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v2.0.0"
+            "v2.0.1"
         }
 
         setContent {
             val scope = rememberCoroutineScope()
-            val adbManager = remember { LocalAdbManager.getInstance(applicationContext) }
 
             var running by remember { mutableStateOf(HostStreamService.isRunning) }
             var daemonConnected by remember { mutableStateOf(HostStreamService.daemonConnected) }
@@ -63,7 +76,7 @@ class MainActivity : ComponentActivity() {
             var statusText by remember { mutableStateOf(HostStreamService.desktopStatus) }
             var pairingStatus by remember {
                 mutableStateOf(
-                    if (adbManager.hasPairedBefore(applicationContext))
+                    if (LocalAdbManager.hasPairedBefore(applicationContext))
                         "Bereits gekoppelt ✓"
                     else
                         "Noch nicht gekoppelt"
@@ -88,7 +101,7 @@ class MainActivity : ComponentActivity() {
                     val latestPair = PairingNotificationHelper.lastPairingStatus
                     if (latestPair.isNotBlank()) {
                         pairingStatus = latestPair
-                    } else if (adbManager.hasPairedBefore(applicationContext)) {
+                    } else if (LocalAdbManager.hasPairedBefore(applicationContext)) {
                         pairingStatus = "Bereits gekoppelt ✓"
                     }
                     delay(400L)
@@ -119,6 +132,18 @@ class MainActivity : ComponentActivity() {
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
+                        }
+
+                        if (lastCrash.isNotBlank()) {
+                            Card(modifier = Modifier.fillMaxWidth()) {
+                                Column(modifier = Modifier.padding(12.dp)) {
+                                    Text(
+                                        text = "Letzter Fehler: $lastCrash",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
                         }
 
                         // Verbindungs- & Live-Status-Karte
@@ -249,12 +274,17 @@ class MainActivity : ComponentActivity() {
                                             pairingStatus = "Koppelt mit 127.0.0.1:$p…"
                                             scope.launch {
                                                 val res = withContext(Dispatchers.IO) {
-                                                    adbManager.pairLocal(applicationContext, p, c)
+                                                    runCatching {
+                                                        LocalAdbManager.getInstance(applicationContext)
+                                                            .pairLocal(applicationContext, p, c)
+                                                            .getOrThrow()
+                                                    }
                                                 }
                                                 pairingStatus = if (res.isSuccess) {
                                                     "Erfolgreich gekoppelt! Jetzt oben „Echten Android-Desktop starten“ tippen."
                                                 } else {
-                                                    "Fehler: ${res.exceptionOrNull()?.message}"
+                                                    val e = res.exceptionOrNull()
+                                                    "Fehler: ${e?.javaClass?.simpleName}: ${e?.message}"
                                                 }
                                             }
                                         },
