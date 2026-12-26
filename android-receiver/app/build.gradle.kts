@@ -1,3 +1,5 @@
+import java.util.Base64
+
 plugins {
     id("com.android.application") version "8.8.0"
     id("org.jetbrains.kotlin.android") version "2.1.0"
@@ -17,7 +19,7 @@ val udKeystoreFile = run {
             if (repoB64.exists()) {
                 val outFile = layout.buildDirectory.file("signing/ultimatedisplay-signing.p12").get().asFile
                 outFile.parentFile.mkdirs()
-                outFile.writeBytes(java.util.Base64.getMimeDecoder().decode(repoB64.readText()))
+                outFile.writeBytes(Base64.getMimeDecoder().decode(repoB64.readText()))
                 outFile
             } else {
                 file("${System.getProperty("user.home")}/.android/ultimatedisplay-signing.p12")
