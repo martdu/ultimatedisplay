@@ -113,7 +113,7 @@ export const CodeStudioView: React.FC<CodeStudioViewProps> = ({
             value={config.appPackageBase}
             onChange={(e) =>
               onUpdateConfig({
-                appPackageBase: e.target.value.replace(/[^a-zA-Z0-9._]/g, '') || 'dev.displaybridge',
+                appPackageBase: e.target.value.replace(/[^a-zA-Z0-9._]/g, '') || 'dev.ultimatedisplay',
               })
             }
             className="w-full text-xs font-mono bg-slate-50 border border-slate-200 rounded-md px-2.5 py-1.5 text-slate-900 outline-none focus:border-blue-600"

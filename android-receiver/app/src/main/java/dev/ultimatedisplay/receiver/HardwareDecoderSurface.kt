@@ -1,4 +1,4 @@
-package dev.displaybridge.receiver
+package dev.ultimatedisplay.receiver
 
 import android.media.MediaCodec
 import android.media.MediaFormat

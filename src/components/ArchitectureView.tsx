@@ -32,7 +32,7 @@ const PIPELINE_STAGES: PipelineStage[] = [
     latencyLanMs: 2.1,
     description:
       'Erzeugt ein echtes, eigenständiges Android-Sekundärdisplay (Android Desktop-Modus / Presentation) mit der exakten Zielauflösung und DPI des Tablets. Das Surface wird direkt ohne GPU-Readback in den Encoder gebunden.',
-    filePath: 'android-host/app/src/main/java/dev/displaybridge/host/VirtualDisplayEngine.kt',
+    filePath: 'android-host/app/src/main/java/dev/ultimatedisplay/host/VirtualDisplayEngine.kt',
   },
   {
     id: 'hw-encode',
@@ -52,7 +52,7 @@ const PIPELINE_STAGES: PipelineStage[] = [
     direction: 'video',
     step: '03',
     title: 'Rust Transport-Kern',
-    subtitle: 'libdisplaybridge.so',
+    subtitle: 'libultimatedisplay.so',
     tech: 'USB-C AOA v2 / LAN TCP & WS',
     latencyUsbMs: 1.2,
     latencyLanMs: 4.8,
@@ -71,7 +71,7 @@ const PIPELINE_STAGES: PipelineStage[] = [
     latencyLanMs: 4.2,
     description:
       'Auf dem OnePlus Pad 3 rendert MediaCodec direkt auf ein Fullscreen-SurfaceView (1-Frame-Queue). Im Browser dekodiert die native WebCodecs-API (VideoDecoder) hardwarebeschleunigt auf ein Canvas.',
-    filePath: 'android-receiver/app/src/main/java/dev/displaybridge/receiver/HardwareDecoderSurface.kt',
+    filePath: 'android-receiver/app/src/main/java/dev/ultimatedisplay/receiver/HardwareDecoderSurface.kt',
   },
   {
     id: 'touch-capture',
@@ -84,7 +84,7 @@ const PIPELINE_STAGES: PipelineStage[] = [
     latencyLanMs: 2.1,
     description:
       'Erfasst bis zu 10 Finger, OnePlus Stylus-Druck und Mauszeiger, kompensiert Letterboxing und normalisiert Koordinaten auf 16-Bit-Ganzzahlen (0..65535) — ein komplettes Touch-Event belegt exakt 28 Byte.',
-    filePath: 'android-receiver/app/src/main/java/dev/displaybridge/receiver/TouchBackchannelView.kt',
+    filePath: 'android-receiver/app/src/main/java/dev/ultimatedisplay/receiver/TouchBackchannelView.kt',
   },
   {
     id: 'touch-inject',
@@ -97,7 +97,7 @@ const PIPELINE_STAGES: PipelineStage[] = [
     latencyLanMs: 0.9,
     description:
       'Rust ruft den Kotlin-TouchInjector per JNI-Thread auf. Über Shizuku/ADB-Shell-Privilegien (ohne Root) wird MotionEvent.setDisplayId() exakt dem zweiten Bildschirm zugeordnet — alternativ greift der AccessibilityService.',
-    filePath: 'android-host/app/src/main/java/dev/displaybridge/host/TouchInjector.kt',
+    filePath: 'android-host/app/src/main/java/dev/ultimatedisplay/host/TouchInjector.kt',
   },
 ];
 

@@ -295,7 +295,7 @@ export const BrowserReceiverView: React.FC<BrowserReceiverViewProps> = ({
       ws.onerror = () => {
         setConnState('error');
         setConnMessage(
-          `Keine Antwort unter ${wsUrl}. Prüfe, ob die DisplayBridge Host-App auf dem Smartphone läuft und im selben WLAN ist.`
+          `Keine Antwort unter ${wsUrl}. Prüfe, ob die UltimateDisplay Host-App auf dem Smartphone läuft und im selben WLAN ist.`
         );
       };
 
@@ -874,7 +874,7 @@ export const BrowserReceiverView: React.FC<BrowserReceiverViewProps> = ({
                           </div>
                         ) : (
                           <div className="flex-1 p-3 font-mono text-[11px] leading-relaxed text-slate-300 overflow-y-auto studio-scroll">
-                            <div className="text-slate-400">displaybridge-host · arm64-v8a</div>
+                            <div className="text-slate-400">ultimatedisplay-host · arm64-v8a</div>
                             <div className="mt-1.5 text-emerald-400">
                               virtual_display_id = 2 ({effectiveWidth}x{effectiveHeight}@{config.fps}Hz)
                             </div>

@@ -9,7 +9,7 @@
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
-        android:label="DisplayBridge Monitor"
+        android:label="UltimateDisplay Monitor"
         android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
 

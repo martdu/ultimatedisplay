@@ -30,13 +30,13 @@ export const BuildGuideView: React.FC<BuildGuideViewProps> = ({
       title: 'Fertige APKs kostenlos über GitHub Actions bauen (ohne Android Studio / Rust)',
       note: 'Der Workflow .github/workflows/build-apks.yml ist bereits im ZIP enthalten und erstellt beide fertigen APKs in der Cloud.',
       command: `# 1. Projekt-ZIP entpacken und in den Ordner wechseln
-unzip displaybridge-*.zip && cd displaybridge-rust-android
+unzip ultimatedisplay-*.zip && cd ultimatedisplay-rust-android
 
 # 2. Neues GitHub-Repository (privat oder öffentlich) anlegen und pushen
 git init -b main
 git add .
-git commit -m "Initial DisplayBridge Rust + Android project"
-git remote add origin https://github.com/<DEIN-NUTZERNAME>/displaybridge.git
+git commit -m "Initial UltimateDisplay Rust + Android project"
+git remote add origin https://github.com/<DEIN-NUTZERNAME>/ultimatedisplay.git
 git push -u origin main
 
 # 3. Auf GitHub im Tab "Actions" -> "Build Android APKs (Rust + Gradle)"
@@ -68,7 +68,7 @@ cd ../android-receiver && gradle assembleDebug`,
       step: '04',
       title: 'Touch-Rückkanal für Display #2 freischalten (ohne Root)',
       note: 'Empfohlen für volles 10-Finger Multi-Touch & Stylus-Druck auf dem virtuellen Zweitbildschirm.',
-      command: `# Option A (empfohlen): Shizuku-App auf Pixel 9a per WLAN-Debugging starten und DisplayBridge autorisieren.
+      command: `# Option A (empfohlen): Shizuku-App auf Pixel 9a per WLAN-Debugging starten und UltimateDisplay autorisieren.
 # Option B (Entwickler-Test über USB-ADB): Desktop-Modus für Sekundärdisplays aktivieren:
 adb shell settings put global force_desktop_mode_on_external_displays 1
 adb shell settings put global enable_freeform_support 1`,
@@ -82,7 +82,7 @@ adb shell settings put global enable_freeform_support 1`,
 #    USB-C 3.2 Datenkabel zwischen Pixel 9a und OnePlus Pad 3 stecken -> AOA v2 startet automatisch.
 
 # 2. Lokales WLAN (OnePlus Pad 3):
-#    Receiver-App findet das Pixel 9a automatisch via mDNS (_displaybridge._tcp.local. Port ${config.lanPort}).
+#    Receiver-App findet das Pixel 9a automatisch via mDNS (_ultimatedisplay._tcp.local. Port ${config.lanPort}).
 
 # 3. Beliebiger Browser im lokalen Netzwerk (PC, Laptop, zweites Tablet):
 #    Im Browser öffnen: http://<PIXEL-9A-LAN-IP>:${config.wsPort}`,

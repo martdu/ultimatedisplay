@@ -14,7 +14,7 @@ import { downloadProjectZip, generateProjectFiles } from './utils/projectBuilder
 
 type ActiveTab = 'receiver' | 'architecture' | 'code' | 'guide';
 
-const STORAGE_KEY = 'displaybridge_project_config_v1';
+const STORAGE_KEY = 'ultimatedisplay_project_config_v1';
 
 function loadInitialConfig(): ProjectConfig {
   try {
@@ -92,7 +92,7 @@ export default function App() {
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 cursor-pointer"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            DisplayBridge
+            UltimateDisplay
           </button>
 
           {/* Zone 2: 4 concise single-line text nav links */}
@@ -211,7 +211,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t border-slate-200 bg-white mt-12">
         <div className="max-w-[1380px] mx-auto px-4 sm:px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500">
-          <span>DisplayBridge · Rust + Android Zweitbildschirm-Monorepo</span>
+          <span>UltimateDisplay · Rust + Android Zweitbildschirm-Monorepo</span>
           <span className="font-mono tabular-nums">
             {config.width}×{config.height} · {config.fps} Hz · {config.codec.toUpperCase()} · Ports {config.lanPort}/{config.wsPort}
           </span>

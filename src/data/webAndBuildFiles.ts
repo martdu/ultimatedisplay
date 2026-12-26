@@ -20,7 +20,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
-  <title>DisplayBridge — Browser Monitor</title>
+  <title>UltimateDisplay — Browser Monitor</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #090d14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
@@ -36,7 +36,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
 <body>
   <header>
     <div class="meta">
-      <strong>DisplayBridge</strong>
+      <strong>UltimateDisplay</strong>
       <span id="status">Verbinde…</span>
       <span id="fps" style="color:#94a3b8;font-family:monospace;">0 FPS</span>
     </div>
@@ -218,23 +218,23 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
       name: 'build-rust-android.sh',
       category: 'root',
       language: 'bash',
-      summary: 'Kompiliert libdisplaybridge.so für ARM64 (Pixel 9a & OnePlus Pad 3) und kopiert es in beide APKs.',
+      summary: 'Kompiliert libultimatedisplay.so für ARM64 (Pixel 9a & OnePlus Pad 3) und kopiert es in beide APKs.',
       content: `#!/usr/bin/env bash
 set -euo pipefail
 
-echo ">> Baue DisplayBridge Rust Core (aarch64-linux-android, Release)..."
+echo ">> Baue UltimateDisplay Rust Core (aarch64-linux-android, Release)..."
 
 cargo ndk \\
   --target aarch64-linux-android \\
   --platform 31 \\
   --output-dir android-host/app/src/main/jniLibs \\
-  build --release -p displaybridge-jni
+  build --release -p ultimatedisplay-jni
 
 mkdir -p android-receiver/app/src/main/jniLibs/arm64-v8a
-cp android-host/app/src/main/jniLibs/arm64-v8a/libdisplaybridge.so \\
-   android-receiver/app/src/main/jniLibs/arm64-v8a/libdisplaybridge.so
+cp android-host/app/src/main/jniLibs/arm64-v8a/libultimatedisplay.so \\
+   android-receiver/app/src/main/jniLibs/arm64-v8a/libultimatedisplay.so
 
-echo ">> Fertig! libdisplaybridge.so liegt in android-host und android-receiver bereit."
+echo ">> Fertig! libultimatedisplay.so liegt in android-host und android-receiver bereit."
 `,
     },
     {
@@ -253,6 +253,8 @@ on:
 jobs:
   build-apks:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Repository auschecken
@@ -281,7 +283,7 @@ jobs:
           echo "ANDROID_HOME=\$SDK_ROOT" >> "\$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=\$SDK_ROOT/ndk/27.2.12479018" >> "\$GITHUB_ENV"
 
-      - name: Rust-Bibliothek (libdisplaybridge.so) für ARM64 bauen
+      - name: Rust-Bibliothek (libultimatedisplay.so) für ARM64 bauen
         run: |
           chmod +x scripts/build-rust-android.sh
           ./scripts/build-rust-android.sh
@@ -299,17 +301,31 @@ jobs:
         working-directory: android-receiver
         run: gradle assembleDebug --no-daemon
 
-      - name: Host-APK (Pixel 9a) als Download bereitstellen
+      - name: Host-APK (Pixel 9a) als Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: DisplayBridge-Host-Pixel9a-APK
+          name: UltimateDisplay-Host-Pixel9a-APK
           path: android-host/app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Receiver-APK (OnePlus Pad 3) als Download bereitstellen
+      - name: Receiver-APK (OnePlus Pad 3) als Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: DisplayBridge-Receiver-Tablet-APK
+          name: UltimateDisplay-Receiver-Tablet-APK
           path: android-receiver/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: APKs direkt und ohne Anmeldung über GitHub Releases veröffentlichen
+        env:
+          GH_TOKEN: \${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android-host/app/build/outputs/apk/debug/app-debug.apk UltimateDisplay-Host-Pixel9a.apk
+          cp android-receiver/app/build/outputs/apk/debug/app-debug.apk UltimateDisplay-Receiver-Tablet.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest UltimateDisplay-Host-Pixel9a.apk UltimateDisplay-Receiver-Tablet.apk --clobber
+          else
+            gh release create latest UltimateDisplay-Host-Pixel9a.apk UltimateDisplay-Receiver-Tablet.apk \\
+              --title "UltimateDisplay Latest APKs" \\
+              --notes "Direkter APK-Download ohne Anmeldung und ohne ZIP-Entpacken (Pixel 9a Host & OnePlus Pad 3 Receiver)."
+          fi
 `,
     },
     {
@@ -318,9 +334,9 @@ jobs:
       category: 'root',
       language: 'markdown',
       summary: 'Komplette Build- und Betriebs-Dokumentation für Pixel 9a, OnePlus Pad 3 und Browser.',
-      content: `# DisplayBridge — Rust & Android Zweitbildschirm
+      content: `# UltimateDisplay — Rust & Android Zweitbildschirm
 
-Zwei native Android-Apps mit gemeinsamem **Rust-Kern** (\`libdisplaybridge.so\`), um den zweiten Android-Bildschirm eines Smartphones (z. B. **Google Pixel 9a**) per **USB-C (AOA v2)** oder **lokalem Netzwerk (LAN + Browser)** an ein Android-Tablet (z. B. **OnePlus Pad 3**) oder beliebige Browser mit **Touch-Rückübertragung** zu senden.
+Zwei native Android-Apps mit gemeinsamem **Rust-Kern** (\`libultimatedisplay.so\`), um den zweiten Android-Bildschirm eines Smartphones (z. B. **Google Pixel 9a**) per **USB-C (AOA v2)** oder **lokalem Netzwerk (LAN + Browser)** an ein Android-Tablet (z. B. **OnePlus Pad 3**) oder beliebige Browser mit **Touch-Rückübertragung** zu senden.
 
 ## Aktuelle Projekt-Konfiguration
 - **Zielauflösung:** ${cfg.width} × ${cfg.height} px (${cfg.dpi} DPI)
@@ -332,8 +348,8 @@ Zwei native Android-Apps mit gemeinsamem **Rust-Kern** (\`libdisplaybridge.so\`)
 ## Fertige APKs über GitHub Actions
 1. Repository auf GitHub öffnen → Tab **Actions** → Workflow **Build Android APKs (Rust + Gradle)**.
 2. Unter **Artifacts** beide APKs herunterladen:
-   - \`DisplayBridge-Host-Pixel9a-APK\` (Smartphone)
-   - \`DisplayBridge-Receiver-Tablet-APK\` (Tablet)
+   - \`UltimateDisplay-Host-Pixel9a-APK\` (Smartphone)
+   - \`UltimateDisplay-Receiver-Tablet-APK\` (Tablet)
 `,
     },
   ];

@@ -32,7 +32,7 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "DisplayBridgeHost"
+rootProject.name = "UltimateDisplayHost"
 include(":app")
 `,
     },
@@ -134,7 +134,7 @@ dependencies {
     </queries>
 
     <application
-        android:label="DisplayBridge Host"
+        android:label="UltimateDisplay Host"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
@@ -162,7 +162,7 @@ dependencies {
         <service
             android:name=".SecondaryTouchAccessibilityService"
             android:exported="false"
-            android:label="DisplayBridge Touch-Steuerung"
+            android:label="UltimateDisplay Touch-Steuerung"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
@@ -184,7 +184,7 @@ dependencies {
       content: `<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <usb-accessory
-        manufacturer="DisplayBridge"
+        manufacturer="UltimateDisplay"
         model="ExternalMonitor"
         version="1.0" />
 </resources>
@@ -210,7 +210,7 @@ dependencies {
       name: 'NativeBridge.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'JNI-Schnittstelle zu libdisplaybridge.so (DirectByteBuffer Zero-Copy & Touch-Callback).',
+      summary: 'JNI-Schnittstelle zu libultimatedisplay.so (DirectByteBuffer Zero-Copy & Touch-Callback).',
       content: `package ${pkg}
 
 import java.nio.ByteBuffer
@@ -231,7 +231,7 @@ interface RemoteInputCallback {
 
 object NativeBridge {
     init {
-        System.loadLibrary("displaybridge")
+        System.loadLibrary("ultimatedisplay")
     }
 
     external fun startHostEngine(
@@ -351,7 +351,7 @@ class VirtualDisplayEngine(
             DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
 
         virtualDisplay = displayManager.createVirtualDisplay(
-            "DisplayBridge-Secondary",
+            "UltimateDisplay-Secondary",
             width,
             height,
             dpi,
@@ -469,7 +469,7 @@ class SecondaryDesktopPresentation(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(context).apply {
-            text = "DisplayBridge · Zweitbildschirm (Display #\${targetDisplay.displayId})"
+            text = "UltimateDisplay · Zweitbildschirm (Display #\${targetDisplay.displayId})"
             textSize = 22f
             setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -812,13 +812,13 @@ class HostStreamService : Service(), RemoteInputCallback {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startForegroundNotification() {
-        val channelId = "displaybridge_stream"
+        val channelId = "ultimatedisplay_stream"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(channelId, "Zweitbildschirm-Streaming", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = Notification.Builder(this, channelId)
-            .setContentTitle("DisplayBridge aktiv")
+            .setContentTitle("UltimateDisplay aktiv")
             .setContentText("Browser: http://\${findLanIpAddress()}:${cfg.wsPort}")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
@@ -889,7 +889,7 @@ class MainActivity : ComponentActivity() {
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         Text(
-                            text = "DisplayBridge Host",
+                            text = "UltimateDisplay Host",
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(

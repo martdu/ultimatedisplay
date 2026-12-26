@@ -1,4 +1,4 @@
-package dev.displaybridge.receiver
+package dev.ultimatedisplay.receiver
 
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
@@ -12,11 +12,11 @@ class UsbHostAoaManager(private val usbManager: UsbManager) {
         private const val AOA_SEND_STRING = 52
         private const val AOA_START_ACCESSORY = 53
 
-        private const val MANUFACTURER = "DisplayBridge"
+        private const val MANUFACTURER = "UltimateDisplay"
         private const val MODEL = "ExternalMonitor"
         private const val DESCRIPTION = "Low-Latency Secondary Display"
         private const val VERSION = "1.0"
-        private const val URI = "https://displaybridge.local"
+        private const val URI = "https://ultimatedisplay.local"
         private const val SERIAL = "DB-PAD3-001"
     }
 

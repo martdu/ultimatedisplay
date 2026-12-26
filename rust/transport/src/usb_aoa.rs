@@ -1,6 +1,6 @@
 use crate::{InputCommand, StreamHub};
 use bytes::{Bytes, BytesMut};
-use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
 

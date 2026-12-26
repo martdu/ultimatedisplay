@@ -40,7 +40,7 @@ strip = "symbols"
       language: 'toml',
       summary: 'Zero-Copy Binärprotokoll für Video-NALUs, Touch, Stylus und Navigation.',
       content: `[package]
-name = "displaybridge-protocol"
+name = "ultimatedisplay-protocol"
 version.workspace = true
 edition.workspace = true
 
@@ -352,12 +352,12 @@ pub fn decode_touch_payload(mut payload: Bytes) -> Result<TouchPacket, ProtocolE
       language: 'toml',
       summary: 'Asynchroner Tokio-Transport: USB-C AOA v2 FD-I/O, TCP_NODELAY LAN-Server, WebSocket & mDNS.',
       content: `[package]
-name = "displaybridge-transport"
+name = "ultimatedisplay-transport"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
-displaybridge-protocol = { path = "../protocol" }
+ultimatedisplay-protocol = { path = "../protocol" }
 bytes = "1.7"
 libc = "0.2"
 tokio = { version = "1.43", features = ["rt-multi-thread", "net", "io-util", "sync", "time"] }
@@ -377,7 +377,7 @@ pub mod lan_server;
 pub mod usb_aoa;
 
 use bytes::Bytes;
-use displaybridge_protocol::TouchPacket;
+use ultimatedisplay_protocol::TouchPacket;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 
@@ -461,7 +461,7 @@ impl StreamHub {
       summary: 'Hochperformanter USB-C AOA v2 Bulk-Transport direkt über den Android File-Descriptor.',
       content: `use crate::{InputCommand, StreamHub};
 use bytes::{Bytes, BytesMut};
-use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
 
@@ -579,7 +579,7 @@ fn read_exact_fd(fd: RawFd, mut dst: &mut [u8]) -> std::io::Result<()> {
       summary: 'Dual-Server auf dem Smartphone: Native TCP_NODELAY + HTTP/WebSocket-Browser-Server mit Sofort-Keyframe.',
       content: `use crate::{InputCommand, StreamHub};
 use bytes::Bytes;
-use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -596,7 +596,7 @@ pub async fn start_lan_servers(
 ) -> std::io::Result<()> {
     // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch im WLAN findet
     if let Ok(mdns) = ServiceDaemon::new() {
-        let service_type = "_displaybridge._tcp.local.";
+        let service_type = "_ultimatedisplay._tcp.local.";
         let host_label = format!("{}.local.", device_name.replace(' ', "-"));
         let ws_port_str = ws_port.to_string();
         let props = [("ws_port", ws_port_str.as_str())];
@@ -761,7 +761,7 @@ fn dispatch_input_packet(
       language: 'rust',
       summary: 'Low-Latency LAN-Receiver-Client für das OnePlus Pad 3 mit sofortigem Touch-Rückkanal.',
       content: `use bytes::BytesMut;
-use displaybridge_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -819,19 +819,19 @@ where
       name: 'Cargo.toml',
       category: 'rust-jni',
       language: 'toml',
-      summary: 'cdylib Crate kompiliert zu libdisplaybridge.so für Host (Pixel 9a) & Receiver (OnePlus Pad 3).',
+      summary: 'cdylib Crate kompiliert zu libultimatedisplay.so für Host (Pixel 9a) & Receiver (OnePlus Pad 3).',
       content: `[package]
-name = "displaybridge-jni"
+name = "ultimatedisplay-jni"
 version.workspace = true
 edition.workspace = true
 
 [lib]
-name = "displaybridge"
+name = "ultimatedisplay"
 crate-type = ["cdylib"]
 
 [dependencies]
-displaybridge-protocol = { path = "../protocol" }
-displaybridge-transport = { path = "../transport" }
+ultimatedisplay-protocol = { path = "../protocol" }
+ultimatedisplay-transport = { path = "../transport" }
 jni = "0.21"
 bytes = "1.7"
 tokio = { version = "1.43", features = ["rt-multi-thread", "sync"] }
@@ -846,11 +846,11 @@ log = "0.4"
       language: 'rust',
       summary: 'Komplette JNI-Brücke für beide Android-Apps: Host Zero-Copy Streaming + Receiver LAN-Client & Touch-Rückkanal.',
       content: `use bytes::{Bytes, BytesMut};
-use displaybridge_protocol::{
+use ultimatedisplay_protocol::{
     encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix, ToolType, TouchAction,
     TouchPacket, VideoCodec,
 };
-use displaybridge_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
+use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
 use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};

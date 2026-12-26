@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.displaybridge.receiver"
+    namespace = "dev.ultimatedisplay.receiver"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.displaybridge.receiver"
+        applicationId = "dev.ultimatedisplay.receiver"
         minSdk = 31
         targetSdk = 35
         versionCode = 2

@@ -1,7 +1,7 @@
 import { TouchAction, ToolType, VideoCodec } from '../types/project';
 
 /**
- * DisplayBridge v1 Binary Wire Protocol
+ * UltimateDisplay v1 Binary Wire Protocol
  * Identical byte layout to `rust/protocol/src/lib.rs` (Big-Endian / Network Byte Order)
  *
  * Header (16 bytes):

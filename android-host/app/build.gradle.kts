@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "dev.displaybridge.host"
+    namespace = "dev.ultimatedisplay.host"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "dev.displaybridge.host"
+        applicationId = "dev.ultimatedisplay.host"
         minSdk = 31
         targetSdk = 35
         versionCode = 2

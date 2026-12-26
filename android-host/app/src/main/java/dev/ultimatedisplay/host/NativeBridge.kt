@@ -1,4 +1,4 @@
-package dev.displaybridge.host
+package dev.ultimatedisplay.host
 
 import java.nio.ByteBuffer
 
@@ -18,7 +18,7 @@ interface RemoteInputCallback {
 
 object NativeBridge {
     init {
-        System.loadLibrary("displaybridge")
+        System.loadLibrary("ultimatedisplay")
     }
 
     external fun startHostEngine(

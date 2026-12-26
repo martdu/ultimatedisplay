@@ -3,7 +3,7 @@ pub mod lan_server;
 pub mod usb_aoa;
 
 use bytes::Bytes;
-use displaybridge_protocol::TouchPacket;
+use ultimatedisplay_protocol::TouchPacket;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 

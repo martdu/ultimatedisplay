@@ -1,4 +1,4 @@
-package dev.displaybridge.host
+package dev.ultimatedisplay.host
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -103,13 +103,13 @@ class HostStreamService : Service(), RemoteInputCallback {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startForegroundNotification() {
-        val channelId = "displaybridge_stream"
+        val channelId = "ultimatedisplay_stream"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(channelId, "Zweitbildschirm-Streaming", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = Notification.Builder(this, channelId)
-            .setContentTitle("DisplayBridge aktiv")
+            .setContentTitle("UltimateDisplay aktiv")
             .setContentText("Browser: http://${findLanIpAddress()}:8765")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()

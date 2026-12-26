@@ -1,6 +1,6 @@
 use crate::{InputCommand, StreamHub};
 use bytes::Bytes;
-use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -17,7 +17,7 @@ pub async fn start_lan_servers(
 ) -> std::io::Result<()> {
     // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch im WLAN findet
     if let Ok(mdns) = ServiceDaemon::new() {
-        let service_type = "_displaybridge._tcp.local.";
+        let service_type = "_ultimatedisplay._tcp.local.";
         let host_label = format!("{}.local.", device_name.replace(' ', "-"));
         let ws_port_str = ws_port.to_string();
         let props = [("ws_port", ws_port_str.as_str())];

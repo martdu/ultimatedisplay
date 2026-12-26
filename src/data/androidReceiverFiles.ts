@@ -31,7 +31,7 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "DisplayBridgeReceiver"
+rootProject.name = "UltimateDisplayReceiver"
 include(":app")
 `,
     },
@@ -115,7 +115,7 @@ dependencies {
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
 
     <application
-        android:label="DisplayBridge Monitor"
+        android:label="UltimateDisplay Monitor"
         android:hardwareAccelerated="true"
         android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen">
 
@@ -158,7 +158,7 @@ interface ReceiverStreamCallback {
 
 object ReceiverNativeBridge {
     init {
-        System.loadLibrary("displaybridge")
+        System.loadLibrary("ultimatedisplay")
     }
 
     external fun startLanClient(
@@ -289,11 +289,11 @@ class UsbHostAoaManager(private val usbManager: UsbManager) {
         private const val AOA_SEND_STRING = 52
         private const val AOA_START_ACCESSORY = 53
 
-        private const val MANUFACTURER = "DisplayBridge"
+        private const val MANUFACTURER = "UltimateDisplay"
         private const val MODEL = "ExternalMonitor"
         private const val DESCRIPTION = "Low-Latency Secondary Display"
         private const val VERSION = "1.0"
-        private const val URI = "https://displaybridge.local"
+        private const val URI = "https://ultimatedisplay.local"
         private const val SERIAL = "DB-PAD3-001"
     }
 
@@ -492,7 +492,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             Text(
-                                text = "DisplayBridge Monitor",
+                                text = "UltimateDisplay Monitor",
                                 style = MaterialTheme.typography.headlineMedium
                             )
                             Text(
@@ -655,7 +655,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         }
         discoveryListener = listener
         try {
-            mgr.discoverServices("_displaybridge._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+            mgr.discoverServices("_ultimatedisplay._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (_: Throwable) {
             // ignore
         }

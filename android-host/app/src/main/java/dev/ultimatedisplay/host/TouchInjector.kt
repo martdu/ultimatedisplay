@@ -1,4 +1,4 @@
-package dev.displaybridge.host
+package dev.ultimatedisplay.host
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription

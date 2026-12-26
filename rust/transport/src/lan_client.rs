@@ -1,5 +1,5 @@
 use bytes::BytesMut;
-use displaybridge_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;

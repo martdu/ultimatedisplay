@@ -1,9 +1,9 @@
 use bytes::{Bytes, BytesMut};
-use displaybridge_protocol::{
+use ultimatedisplay_protocol::{
     encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix, ToolType, TouchAction,
     TouchPacket, VideoCodec,
 };
-use displaybridge_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
+use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
 use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
@@ -45,7 +45,7 @@ fn receiver_task_slot() -> &'static Mutex<Option<JoinHandle<()>>> {
 // ============================================================================
 
 #[no_mangle]
-pub extern "system" fn Java_dev_displaybridge_host_NativeBridge_startHostEngine<'local>(
+pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_startHostEngine<'local>(
     mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     native_port: jint,
@@ -131,7 +131,7 @@ pub extern "system" fn Java_dev_displaybridge_host_NativeBridge_startHostEngine<
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_displaybridge_host_NativeBridge_attachUsbFd<'local>(
+pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_attachUsbFd<'local>(
     _env: JNIEnv<'local>,
     _cls: JClass<'local>,
     raw_fd: jint,
@@ -143,7 +143,7 @@ pub extern "system" fn Java_dev_displaybridge_host_NativeBridge_attachUsbFd<'loc
 
 /// ZERO-COPY Hot-Path mit automatischem SPS/PPS-Caching und Keyframe-Vorsatz.
 #[no_mangle]
-pub extern "system" fn Java_dev_displaybridge_host_NativeBridge_pushEncodedFrame<'local>(
+pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_pushEncodedFrame<'local>(
     env: JNIEnv<'local>,
     _cls: JClass<'local>,
     direct_buffer: JByteBuffer<'local>,
@@ -198,7 +198,7 @@ pub extern "system" fn Java_dev_displaybridge_host_NativeBridge_pushEncodedFrame
 // ============================================================================
 
 #[no_mangle]
-pub extern "system" fn Java_dev_displaybridge_receiver_ReceiverNativeBridge_startLanClient<'local>(
+pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_startLanClient<'local>(
     mut env: JNIEnv<'local>,
     _cls: JClass<'local>,
     host_ip: JString<'local>,
@@ -284,7 +284,7 @@ pub extern "system" fn Java_dev_displaybridge_receiver_ReceiverNativeBridge_star
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_displaybridge_receiver_ReceiverNativeBridge_stopReceiver<'local>(
+pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_stopReceiver<'local>(
     _env: JNIEnv<'local>,
     _cls: JClass<'local>,
 ) {
@@ -299,7 +299,7 @@ pub extern "system" fn Java_dev_displaybridge_receiver_ReceiverNativeBridge_stop
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_displaybridge_receiver_ReceiverNativeBridge_sendTouch<'local>(
+pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_sendTouch<'local>(
     _env: JNIEnv<'local>,
     _cls: JClass<'local>,
     action: jint,
@@ -342,7 +342,7 @@ pub extern "system" fn Java_dev_displaybridge_receiver_ReceiverNativeBridge_send
 }
 
 #[no_mangle]
-pub extern "system" fn Java_dev_displaybridge_receiver_ReceiverNativeBridge_sendNav<'local>(
+pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_sendNav<'local>(
     _env: JNIEnv<'local>,
     _cls: JClass<'local>,
     nav_cmd: jint,

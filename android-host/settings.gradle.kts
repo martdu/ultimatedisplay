@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "DisplayBridgeHost"
+rootProject.name = "UltimateDisplayHost"
 include(":app")

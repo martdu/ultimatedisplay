@@ -1,4 +1,4 @@
-package dev.displaybridge.host
+package dev.ultimatedisplay.host
 
 import android.content.Intent
 import android.os.Bundle
@@ -29,7 +29,7 @@ class MainActivity : ComponentActivity() {
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         Text(
-                            text = "DisplayBridge Host",
+                            text = "UltimateDisplay Host",
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(

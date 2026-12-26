@@ -1,4 +1,4 @@
-package dev.displaybridge.receiver
+package dev.ultimatedisplay.receiver
 
 import android.content.Context
 import android.hardware.usb.UsbManager
@@ -57,7 +57,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
                             Text(
-                                text = "DisplayBridge Monitor",
+                                text = "UltimateDisplay Monitor",
                                 style = MaterialTheme.typography.headlineMedium
                             )
                             Text(
@@ -220,7 +220,7 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
         }
         discoveryListener = listener
         try {
-            mgr.discoverServices("_displaybridge._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+            mgr.discoverServices("_ultimatedisplay._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
         } catch (_: Throwable) {
             // ignore
         }

@@ -8,6 +8,8 @@ on:
 jobs:
   build-apks:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Repository auschecken
@@ -36,7 +38,7 @@ jobs:
           echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      - name: Rust-Bibliothek (libdisplaybridge.so) für ARM64 bauen
+      - name: Rust-Bibliothek (libultimatedisplay.so) für ARM64 bauen
         run: |
           chmod +x scripts/build-rust-android.sh
           ./scripts/build-rust-android.sh
@@ -54,14 +56,28 @@ jobs:
         working-directory: android-receiver
         run: gradle assembleDebug --no-daemon
 
-      - name: Host-APK (Pixel 9a) als Download bereitstellen
+      - name: Host-APK (Pixel 9a) als Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: DisplayBridge-Host-Pixel9a-APK
+          name: UltimateDisplay-Host-Pixel9a-APK
           path: android-host/app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Receiver-APK (OnePlus Pad 3) als Download bereitstellen
+      - name: Receiver-APK (OnePlus Pad 3) als Artifact bereitstellen
         uses: actions/upload-artifact@v4
         with:
-          name: DisplayBridge-Receiver-Tablet-APK
+          name: UltimateDisplay-Receiver-Tablet-APK
           path: android-receiver/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: APKs direkt und ohne Anmeldung über GitHub Releases veröffentlichen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp android-host/app/build/outputs/apk/debug/app-debug.apk UltimateDisplay-Host-Pixel9a.apk
+          cp android-receiver/app/build/outputs/apk/debug/app-debug.apk UltimateDisplay-Receiver-Tablet.apk
+          if gh release view latest >/dev/null 2>&1; then
+            gh release upload latest UltimateDisplay-Host-Pixel9a.apk UltimateDisplay-Receiver-Tablet.apk --clobber
+          else
+            gh release create latest UltimateDisplay-Host-Pixel9a.apk UltimateDisplay-Receiver-Tablet.apk \
+              --title "UltimateDisplay Latest APKs" \
+              --notes "Direkter APK-Download ohne Anmeldung und ohne ZIP-Entpacken (Pixel 9a Host & OnePlus Pad 3 Receiver)."
+          fi

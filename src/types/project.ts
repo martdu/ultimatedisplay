@@ -108,7 +108,7 @@ export const DEVICE_PRESETS: DevicePreset[] = [
 ];
 
 export const DEFAULT_CONFIG: ProjectConfig = {
-  appPackageBase: 'dev.displaybridge',
+  appPackageBase: 'dev.ultimatedisplay',
   width: 1920,
   height: 1200,
   dpi: 240,

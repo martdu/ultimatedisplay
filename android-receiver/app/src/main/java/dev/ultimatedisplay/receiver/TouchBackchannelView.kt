@@ -1,4 +1,4 @@
-package dev.displaybridge.receiver
+package dev.ultimatedisplay.receiver
 
 import android.content.Context
 import android.view.MotionEvent

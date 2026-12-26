@@ -1,4 +1,4 @@
-package dev.displaybridge.host
+package dev.ultimatedisplay.host
 
 import android.app.ActivityOptions
 import android.app.Presentation
@@ -69,7 +69,7 @@ class SecondaryDesktopPresentation(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(context).apply {
-            text = "DisplayBridge · Zweitbildschirm (Display #${targetDisplay.displayId})"
+            text = "UltimateDisplay · Zweitbildschirm (Display #${targetDisplay.displayId})"
             textSize = 22f
             setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(Color.WHITE)

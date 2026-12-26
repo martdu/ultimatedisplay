@@ -1,4 +1,4 @@
-package dev.displaybridge.host
+package dev.ultimatedisplay.host
 
 import android.content.Context
 import android.hardware.display.DisplayManager
@@ -88,7 +88,7 @@ class VirtualDisplayEngine(
             DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
 
         virtualDisplay = displayManager.createVirtualDisplay(
-            "DisplayBridge-Secondary",
+            "UltimateDisplay-Secondary",
             width,
             height,
             dpi,

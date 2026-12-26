@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "DisplayBridgeReceiver"
+rootProject.name = "UltimateDisplayReceiver"
 include(":app")

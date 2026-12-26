@@ -1,4 +1,4 @@
-package dev.displaybridge.receiver
+package dev.ultimatedisplay.receiver
 
 interface ReceiverStreamCallback {
     fun onVideoFrame(
@@ -14,7 +14,7 @@ interface ReceiverStreamCallback {
 
 object ReceiverNativeBridge {
     init {
-        System.loadLibrary("displaybridge")
+        System.loadLibrary("ultimatedisplay")
     }
 
     external fun startLanClient(
