@@ -25,7 +25,7 @@ jobs:
           targets: aarch64-linux-android
 
       - name: cargo-ndk installieren
-        uses: taiki-e/install-action@cargo-ndk
+        run: cargo install cargo-ndk --locked
 
       - name: Android SDK & NDK r27 installieren
         uses: android-actions/setup-android@v3
@@ -34,7 +34,7 @@ jobs:
         run: |
           yes | sdkmanager --licenses > /dev/null || true
           sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Rust-Bibliothek (libdisplaybridge.so) für ARM64 bauen
         run: |
