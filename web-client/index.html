@@ -14,12 +14,14 @@
     button:hover { background: #2563eb; border-color: #2563eb; }
     main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; background: #05080f; overflow: hidden; }
     canvas { max-width: 100%; max-height: 100%; background: #000; touch-action: none; cursor: crosshair; }
+    #waiting { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; pointer-events: none; color: #cbd5e1; background: rgba(5, 8, 15, 0.78); }
+    #waiting small { color: #94a3b8; max-width: 460px; line-height: 1.5; }
   </style>
 </head>
 <body>
   <header>
     <div class="meta">
-      <strong>UltimateDisplay</strong>
+      <strong>UltimateDisplay v1.3.0</strong>
       <span id="status">Verbinde…</span>
       <span id="mode" style="color:#60a5fa;font-family:monospace;"></span>
       <span id="fps" style="color:#94a3b8;font-family:monospace;">0 FPS</span>
@@ -34,6 +36,10 @@
   </header>
   <main>
     <canvas id="screen" width="1920" height="1200"></canvas>
+    <div id="waiting">
+      <div id="waitTitle" style="font-size:16px;font-weight:600;">Warte auf erstes Bild vom Smartphone…</div>
+      <small id="waitHint">Öffne UltimateDisplay Host (v1.3.0) auf dem Smartphone, tippe auf „Zweitbildschirm starten“ und lasse die App kurz im Vordergrund.</small>
+    </div>
   </main>
 
   <script>
@@ -42,6 +48,8 @@
     const statusEl = document.getElementById('status');
     const modeEl = document.getElementById('mode');
     const fpsEl = document.getElementById('fps');
+    const waitingEl = document.getElementById('waiting');
+    const waitTitleEl = document.getElementById('waitTitle');
     const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/stream';
 
     let ws;
@@ -50,8 +58,17 @@
     let waitingForKey = true;
     let frameCount = 0;
     let totalRendered = 0;
+    let rxPackets = 0;
     let useJpegFallback = !('VideoDecoder' in window);
     let decodingJpeg = false;
+
+    function markFrameRendered() {
+      frameCount++;
+      totalRendered++;
+      if (waitingEl && waitingEl.style.display !== 'none') {
+        waitingEl.style.display = 'none';
+      }
+    }
 
     setInterval(() => {
       fpsEl.textContent = frameCount + ' FPS';
@@ -95,8 +112,7 @@
           }
           ctx.drawImage(frame, 0, 0);
           frame.close();
-          frameCount++;
-          totalRendered++;
+          markFrameRendered();
         },
         error: () => {
           useJpegFallback = true;
@@ -141,8 +157,7 @@
           }
           ctx.drawImage(bmp, 0, 0);
           bmp.close();
-          frameCount++;
-          totalRendered++;
+          markFrameRendered();
           decodingJpeg = false;
         }).catch(() => { decodingJpeg = false; });
       } else {
@@ -155,8 +170,7 @@
           }
           ctx.drawImage(img, 0, 0);
           URL.revokeObjectURL(url);
-          frameCount++;
-          totalRendered++;
+          markFrameRendered();
           decodingJpeg = false;
         };
         img.onerror = () => { URL.revokeObjectURL(url); decodingJpeg = false; };
@@ -187,6 +201,10 @@
         if (view.byteLength < 16 || view.getUint8(0) !== 0x44 || view.getUint8(1) !== 0x42) return;
         const type = view.getUint8(3);
         const payloadLen = view.getUint32(12, false);
+        rxPackets++;
+        if (totalRendered === 0 && waitTitleEl) {
+          waitTitleEl.textContent = 'Verbunden · ' + rxPackets + ' Pakete empfangen (Typ 0x' + type.toString(16) + ')…';
+        }
 
         // 0x12: Universeller HTTP-JPEG-Frame (funktioniert in JEDEM Browser über http://)
         if (type === 0x12 && payloadLen > 0) {

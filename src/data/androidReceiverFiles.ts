@@ -67,8 +67,8 @@ android {
         applicationId = "${pkg}"
         minSdk = 31
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -446,8 +446,11 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -470,8 +473,16 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
     private var statusMessage by mutableStateOf("Suche Pixel-Host im lokalen WLAN…")
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val versionLabel = try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            "v\${info.versionName} (Build \${info.longVersionCode})"
+        } catch (_: Throwable) {
+            "v1.3.0"
+        }
 
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
         aoaManager = UsbHostAoaManager(usbManager)
@@ -488,13 +499,26 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                         Column(
                             modifier = Modifier
                                 .fillMaxSize()
-                                .padding(32.dp),
+                                .safeDrawingPadding()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 24.dp, vertical = 20.dp),
                             verticalArrangement = Arrangement.spacedBy(16.dp)
                         ) {
-                            Text(
-                                text = "UltimateDisplay Monitor",
-                                style = MaterialTheme.typography.headlineMedium
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "UltimateDisplay Monitor",
+                                    style = MaterialTheme.typography.headlineSmall
+                                )
+                                Text(
+                                    text = versionLabel,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
                             Text(
                                 text = statusMessage,
                                 style = MaterialTheme.typography.bodyMedium
@@ -568,10 +592,11 @@ class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
                             }
                         )
 
-                        // Dezente Navigations- & Trennleiste oben rechts
+                        // Dezente Navigations- & Trennleiste oben rechts (mit Safe-Area für Cutout)
                         Row(
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
+                                .safeDrawingPadding()
                                 .padding(12.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {

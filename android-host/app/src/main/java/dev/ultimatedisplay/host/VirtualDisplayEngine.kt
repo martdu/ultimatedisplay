@@ -41,8 +41,14 @@ class VirtualDisplayEngine(
     private val jpegModeActive = AtomicBoolean(false)
     private var lastJpegEncodeMs = 0L
     private val jpegBaos = ByteArrayOutputStream(96 * 1024)
+    private var reusableRowBuf: ByteArray? = null
+    private var reusableTightBuf: ByteBuffer? = null
 
     val sentFrames = AtomicLong(0)
+    val jpegFrames = AtomicLong(0)
+
+    @Volatile
+    var lastError: String = ""
 
     val isJpegMode: Boolean
         get() = jpegModeActive.get()
@@ -55,18 +61,57 @@ class VirtualDisplayEngine(
 
     fun start(): Int {
         val mime = MediaFormat.MIMETYPE_VIDEO_AVC
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+        val surface: Surface = try {
+            val hwCodec = createAndStartEncoder(mime)
+            codec = hwCodec
+            hwCodec.createInputSurface().also { encoderSurface = it }
+        } catch (e: Throwable) {
+            lastError = "H.264-Fallback auf JPEG: ${e.message}"
+            jpegModeActive.set(true)
+            ensureImageReader().surface
         }
 
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val primaryFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+        val fallbackFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+
+        virtualDisplay = try {
+            displayManager.createVirtualDisplay(
+                "UltimateDisplay-Secondary",
+                width,
+                height,
+                dpi,
+                surface,
+                primaryFlags
+            )
+        } catch (_: SecurityException) {
+            displayManager.createVirtualDisplay(
+                "UltimateDisplay-Secondary",
+                width,
+                height,
+                dpi,
+                surface,
+                fallbackFlags
+            )
+        }
+
+        if (jpegModeActive.get()) {
+            jpegHandler.post {
+                val reader = ensureImageReader()
+                virtualDisplay?.surface = reader.surface
+                try {
+                    virtualDisplay?.resize(width, height, dpi)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return secondaryDisplayId
+    }
+
+    private fun createAndStartEncoder(mime: String): MediaCodec {
         val hwCodec = MediaCodec.createEncoderByType(mime)
         hwCodec.setCallback(object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(mc: MediaCodec, index: Int) = Unit
@@ -96,10 +141,11 @@ class VirtualDisplayEngine(
                 mc.releaseOutputBuffer(index, false)
             }
 
-            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) = Unit
+            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                lastError = "Encoder: ${e.diagnosticInfo}"
+            }
 
             override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) {
-                // SPS/PPS auch explizit aus MediaFormat an Rust senden
                 val csd0 = fmt.getByteBuffer("csd-0")
                 val csd1 = fmt.getByteBuffer("csd-1")
                 if (csd0 != null) {
@@ -121,26 +167,106 @@ class VirtualDisplayEngine(
             }
         }, encoderHandler)
 
-        hwCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = hwCodec.createInputSurface()
+        try {
+            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+            }
+            hwCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (_: Throwable) {
+            // Minimal-Format für maximale Gerätekompatibilität (z.B. Tensor / Exynos)
+            val fallbackFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            hwCodec.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
         hwCodec.start()
+        return hwCodec
+    }
 
-        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+    private fun ensureImageReader(): ImageReader {
+        imageReader?.let { return it }
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+        reader.setOnImageAvailableListener({ ir ->
+            val img = try {
+                ir.acquireLatestImage()
+            } catch (_: Throwable) {
+                null
+            } ?: return@setOnImageAvailableListener
 
-        virtualDisplay = displayManager.createVirtualDisplay(
-            "UltimateDisplay-Secondary",
-            width,
-            height,
-            dpi,
-            surface,
-            flags
-        )
-        codec = hwCodec
-        encoderSurface = surface
-        return secondaryDisplayId
+            try {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastJpegEncodeMs < 33L) return@setOnImageAvailableListener // ~30 FPS
+                lastJpegEncodeMs = now
+
+                val plane = img.planes[0]
+                val buffer = plane.buffer
+                buffer.rewind()
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val imgW = img.width
+                val imgH = img.height
+                val rowBytes = imgW * pixelStride
+
+                val bmp = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888)
+                if (rowStride == rowBytes && buffer.remaining() >= rowBytes * imgH) {
+                    bmp.copyPixelsFromBuffer(buffer)
+                } else {
+                    // Row-by-row Copy: 100% sicher bei GPU-Row-Padding (Google Tensor G4 / Mali)
+                    val totalBytes = rowBytes * imgH
+                    val rowBuf = reusableRowBuf?.takeIf { it.size == rowBytes }
+                        ?: ByteArray(rowBytes).also { reusableRowBuf = it }
+                    val tight = reusableTightBuf?.takeIf { it.capacity() == totalBytes }
+                        ?: ByteBuffer.allocate(totalBytes).also { reusableTightBuf = it }
+                    tight.clear()
+                    val limit = buffer.limit()
+                    for (y in 0 until imgH) {
+                        val pos = y * rowStride
+                        if (pos + rowBytes > limit) break
+                        buffer.position(pos)
+                        buffer.get(rowBuf, 0, rowBytes)
+                        tight.put(rowBuf)
+                    }
+                    tight.rewind()
+                    bmp.copyPixelsFromBuffer(tight)
+                }
+
+                val targetW = imgW.coerceAtMost(1280)
+                val targetH = ((imgH.toLong() * targetW) / imgW).toInt().coerceAtLeast(1)
+                val scaled = if (targetW != imgW) {
+                    Bitmap.createScaledBitmap(bmp, targetW, targetH, false)
+                } else {
+                    bmp
+                }
+
+                jpegBaos.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 72, jpegBaos)
+                val bytes = jpegBaos.toByteArray()
+
+                if (scaled !== bmp) scaled.recycle()
+                bmp.recycle()
+
+                NativeBridge.pushJpegFrame(bytes, now * 1000L)
+                sentFrames.incrementAndGet()
+                jpegFrames.incrementAndGet()
+                lastError = ""
+            } catch (e: Throwable) {
+                lastError = "JPEG-Frame: ${e.javaClass.simpleName}: ${e.message}"
+            } finally {
+                img.close()
+            }
+        }, jpegHandler)
+        imageReader = reader
+        return reader
     }
 
     /**
@@ -148,70 +274,24 @@ class VirtualDisplayEngine(
      * und universellem HTTP-JPEG-Stream (jeder Browser über unverschlüsseltes LAN-HTTP) um.
      */
     fun setJpegMode(enabled: Boolean) {
-        if (jpegModeActive.getAndSet(enabled) == enabled) return
+        jpegModeActive.set(enabled)
         jpegHandler.post {
             val vd = virtualDisplay ?: return@post
             if (enabled) {
-                if (imageReader == null) {
-                    val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-                    reader.setOnImageAvailableListener({ ir ->
-                        val img = try {
-                            ir.acquireLatestImage()
-                        } catch (_: Throwable) {
-                            null
-                        } ?: return@setOnImageAvailableListener
-
-                        try {
-                            val now = SystemClock.uptimeMillis()
-                            if (now - lastJpegEncodeMs < 30L) return@setOnImageAvailableListener // ~33 FPS flüssig
-                            lastJpegEncodeMs = now
-
-                            val plane = img.planes[0]
-                            val buffer = plane.buffer
-                            buffer.rewind()
-                            val pixelStride = plane.pixelStride
-                            val rowStride = plane.rowStride
-                            val rowPadding = rowStride - pixelStride * width
-                            val paddedWidth = width + rowPadding / pixelStride
-
-                            val fullBmp = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-                            fullBmp.copyPixelsFromBuffer(buffer)
-                            val cropped = if (paddedWidth != width) {
-                                Bitmap.createBitmap(fullBmp, 0, 0, width, height)
-                            } else {
-                                fullBmp
-                            }
-
-                            // Leicht auf 1280px Breite skalieren für extrem geringe Latenz im WLAN
-                            val targetW = width.coerceAtMost(1280)
-                            val targetH = ((height.toLong() * targetW) / width).toInt().coerceAtLeast(1)
-                            val scaled = if (targetW != width) {
-                                Bitmap.createScaledBitmap(cropped, targetW, targetH, false)
-                            } else {
-                                cropped
-                            }
-
-                            jpegBaos.reset()
-                            scaled.compress(Bitmap.CompressFormat.JPEG, 72, jpegBaos)
-                            val bytes = jpegBaos.toByteArray()
-
-                            if (scaled !== cropped) scaled.recycle()
-                            if (cropped !== fullBmp) cropped.recycle()
-                            fullBmp.recycle()
-
-                            NativeBridge.pushJpegFrame(bytes, now * 1000L)
-                            sentFrames.incrementAndGet()
-                        } catch (_: Throwable) {
-                            // einzelnes Frame überspringen
-                        } finally {
-                            img.close()
-                        }
-                    }, jpegHandler)
-                    imageReader = reader
+                val reader = ensureImageReader()
+                vd.surface = reader.surface
+                try {
+                    // Erzwingt sofortiges SurfaceFlinger-Rebinding auf Pixel / Android 15–16
+                    vd.resize(width, height, dpi)
+                } catch (_: Throwable) {
                 }
-                vd.surface = imageReader?.surface
             } else {
-                vd.surface = encoderSurface
+                val encSurf = encoderSurface ?: return@post
+                vd.surface = encSurf
+                try {
+                    vd.resize(width, height, dpi)
+                } catch (_: Throwable) {
+                }
                 requestSyncFrame()
             }
         }
@@ -243,6 +323,8 @@ class VirtualDisplayEngine(
             imageReader = null
             codec = null
             encoderSurface = null
+            reusableRowBuf = null
+            reusableTightBuf = null
             encoderThread.quitSafely()
             jpegThread.quitSafely()
         }

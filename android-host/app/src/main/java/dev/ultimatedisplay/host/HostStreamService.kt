@@ -1,6 +1,5 @@
 package dev.ultimatedisplay.host
 
-import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -63,7 +62,12 @@ class HostStreamService : Service(), RemoteInputCallback {
         normY: Int,
         pressure: Int
     ) {
-        touchInjector?.handleRemoteTouch(action, pointerId, toolType, normX, normY, pressure)
+        if (SecondaryTouchAccessibilityService.isEnabled) {
+            touchInjector?.handleRemoteTouch(action, pointerId, toolType, normX, normY, pressure)
+        } else {
+            // Direkt-Touch im eigenen Desktop-Launcher ohne Bedienungshilfen!
+            onPresentationTouch?.invoke(action, normX, normY)
+        }
     }
 
     override fun onRemoteNav(navCommand: Int) {
@@ -116,6 +120,9 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var activeEngine: VirtualDisplayEngine? = null
+
+        @Volatile
+        var onPresentationTouch: ((action: Int, normX: Int, normY: Int) -> Unit)? = null
 
         fun findLanIpAddress(): String {
             return try {

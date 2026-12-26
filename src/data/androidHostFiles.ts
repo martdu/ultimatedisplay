@@ -68,8 +68,8 @@ android {
         applicationId = "${pkg}"
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -318,8 +318,14 @@ class VirtualDisplayEngine(
     private val jpegModeActive = AtomicBoolean(false)
     private var lastJpegEncodeMs = 0L
     private val jpegBaos = ByteArrayOutputStream(96 * 1024)
+    private var reusableRowBuf: ByteArray? = null
+    private var reusableTightBuf: ByteBuffer? = null
 
     val sentFrames = AtomicLong(0)
+    val jpegFrames = AtomicLong(0)
+
+    @Volatile
+    var lastError: String = ""
 
     val isJpegMode: Boolean
         get() = jpegModeActive.get()
@@ -332,18 +338,57 @@ class VirtualDisplayEngine(
 
     fun start(): Int {
         val mime = ${mimeType}
-        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
-            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0)
-            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+        val surface: Surface = try {
+            val hwCodec = createAndStartEncoder(mime)
+            codec = hwCodec
+            hwCodec.createInputSurface().also { encoderSurface = it }
+        } catch (e: Throwable) {
+            lastError = "H.264-Fallback auf JPEG: \${e.message}"
+            jpegModeActive.set(true)
+            ensureImageReader().surface
         }
 
+        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val primaryFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+        val fallbackFlags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
+            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+
+        virtualDisplay = try {
+            displayManager.createVirtualDisplay(
+                "UltimateDisplay-Secondary",
+                width,
+                height,
+                dpi,
+                surface,
+                primaryFlags
+            )
+        } catch (_: SecurityException) {
+            displayManager.createVirtualDisplay(
+                "UltimateDisplay-Secondary",
+                width,
+                height,
+                dpi,
+                surface,
+                fallbackFlags
+            )
+        }
+
+        if (jpegModeActive.get()) {
+            jpegHandler.post {
+                val reader = ensureImageReader()
+                virtualDisplay?.surface = reader.surface
+                try {
+                    virtualDisplay?.resize(width, height, dpi)
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return secondaryDisplayId
+    }
+
+    private fun createAndStartEncoder(mime: String): MediaCodec {
         val hwCodec = MediaCodec.createEncoderByType(mime)
         hwCodec.setCallback(object : MediaCodec.Callback() {
             override fun onInputBufferAvailable(mc: MediaCodec, index: Int) = Unit
@@ -373,10 +418,11 @@ class VirtualDisplayEngine(
                 mc.releaseOutputBuffer(index, false)
             }
 
-            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) = Unit
+            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                lastError = "Encoder: \${e.diagnosticInfo}"
+            }
 
             override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) {
-                // SPS/PPS auch explizit aus MediaFormat an Rust senden
                 val csd0 = fmt.getByteBuffer("csd-0")
                 val csd1 = fmt.getByteBuffer("csd-1")
                 if (csd0 != null) {
@@ -398,26 +444,106 @@ class VirtualDisplayEngine(
             }
         }, encoderHandler)
 
-        hwCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        val surface = hwCodec.createInputSurface()
+        try {
+            val format = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+            }
+            hwCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        } catch (_: Throwable) {
+            // Minimal-Format für maximale Gerätekompatibilität (z.B. Tensor / Exynos)
+            val fallbackFormat = MediaFormat.createVideoFormat(mime, width, height).apply {
+                setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            }
+            hwCodec.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        }
         hwCodec.start()
+        return hwCodec
+    }
 
-        val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
-            DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
+    private fun ensureImageReader(): ImageReader {
+        imageReader?.let { return it }
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 3)
+        reader.setOnImageAvailableListener({ ir ->
+            val img = try {
+                ir.acquireLatestImage()
+            } catch (_: Throwable) {
+                null
+            } ?: return@setOnImageAvailableListener
 
-        virtualDisplay = displayManager.createVirtualDisplay(
-            "UltimateDisplay-Secondary",
-            width,
-            height,
-            dpi,
-            surface,
-            flags
-        )
-        codec = hwCodec
-        encoderSurface = surface
-        return secondaryDisplayId
+            try {
+                val now = SystemClock.uptimeMillis()
+                if (now - lastJpegEncodeMs < 33L) return@setOnImageAvailableListener // ~30 FPS
+                lastJpegEncodeMs = now
+
+                val plane = img.planes[0]
+                val buffer = plane.buffer
+                buffer.rewind()
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val imgW = img.width
+                val imgH = img.height
+                val rowBytes = imgW * pixelStride
+
+                val bmp = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888)
+                if (rowStride == rowBytes && buffer.remaining() >= rowBytes * imgH) {
+                    bmp.copyPixelsFromBuffer(buffer)
+                } else {
+                    // Row-by-row Copy: 100% sicher bei GPU-Row-Padding (Google Tensor G4 / Mali)
+                    val totalBytes = rowBytes * imgH
+                    val rowBuf = reusableRowBuf?.takeIf { it.size == rowBytes }
+                        ?: ByteArray(rowBytes).also { reusableRowBuf = it }
+                    val tight = reusableTightBuf?.takeIf { it.capacity() == totalBytes }
+                        ?: ByteBuffer.allocate(totalBytes).also { reusableTightBuf = it }
+                    tight.clear()
+                    val limit = buffer.limit()
+                    for (y in 0 until imgH) {
+                        val pos = y * rowStride
+                        if (pos + rowBytes > limit) break
+                        buffer.position(pos)
+                        buffer.get(rowBuf, 0, rowBytes)
+                        tight.put(rowBuf)
+                    }
+                    tight.rewind()
+                    bmp.copyPixelsFromBuffer(tight)
+                }
+
+                val targetW = imgW.coerceAtMost(1280)
+                val targetH = ((imgH.toLong() * targetW) / imgW).toInt().coerceAtLeast(1)
+                val scaled = if (targetW != imgW) {
+                    Bitmap.createScaledBitmap(bmp, targetW, targetH, false)
+                } else {
+                    bmp
+                }
+
+                jpegBaos.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 72, jpegBaos)
+                val bytes = jpegBaos.toByteArray()
+
+                if (scaled !== bmp) scaled.recycle()
+                bmp.recycle()
+
+                NativeBridge.pushJpegFrame(bytes, now * 1000L)
+                sentFrames.incrementAndGet()
+                jpegFrames.incrementAndGet()
+                lastError = ""
+            } catch (e: Throwable) {
+                lastError = "JPEG-Frame: \${e.javaClass.simpleName}: \${e.message}"
+            } finally {
+                img.close()
+            }
+        }, jpegHandler)
+        imageReader = reader
+        return reader
     }
 
     /**
@@ -425,70 +551,24 @@ class VirtualDisplayEngine(
      * und universellem HTTP-JPEG-Stream (jeder Browser über unverschlüsseltes LAN-HTTP) um.
      */
     fun setJpegMode(enabled: Boolean) {
-        if (jpegModeActive.getAndSet(enabled) == enabled) return
+        jpegModeActive.set(enabled)
         jpegHandler.post {
             val vd = virtualDisplay ?: return@post
             if (enabled) {
-                if (imageReader == null) {
-                    val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-                    reader.setOnImageAvailableListener({ ir ->
-                        val img = try {
-                            ir.acquireLatestImage()
-                        } catch (_: Throwable) {
-                            null
-                        } ?: return@setOnImageAvailableListener
-
-                        try {
-                            val now = SystemClock.uptimeMillis()
-                            if (now - lastJpegEncodeMs < 30L) return@setOnImageAvailableListener // ~33 FPS flüssig
-                            lastJpegEncodeMs = now
-
-                            val plane = img.planes[0]
-                            val buffer = plane.buffer
-                            buffer.rewind()
-                            val pixelStride = plane.pixelStride
-                            val rowStride = plane.rowStride
-                            val rowPadding = rowStride - pixelStride * width
-                            val paddedWidth = width + rowPadding / pixelStride
-
-                            val fullBmp = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
-                            fullBmp.copyPixelsFromBuffer(buffer)
-                            val cropped = if (paddedWidth != width) {
-                                Bitmap.createBitmap(fullBmp, 0, 0, width, height)
-                            } else {
-                                fullBmp
-                            }
-
-                            // Leicht auf 1280px Breite skalieren für extrem geringe Latenz im WLAN
-                            val targetW = width.coerceAtMost(1280)
-                            val targetH = ((height.toLong() * targetW) / width).toInt().coerceAtLeast(1)
-                            val scaled = if (targetW != width) {
-                                Bitmap.createScaledBitmap(cropped, targetW, targetH, false)
-                            } else {
-                                cropped
-                            }
-
-                            jpegBaos.reset()
-                            scaled.compress(Bitmap.CompressFormat.JPEG, 72, jpegBaos)
-                            val bytes = jpegBaos.toByteArray()
-
-                            if (scaled !== cropped) scaled.recycle()
-                            if (cropped !== fullBmp) cropped.recycle()
-                            fullBmp.recycle()
-
-                            NativeBridge.pushJpegFrame(bytes, now * 1000L)
-                            sentFrames.incrementAndGet()
-                        } catch (_: Throwable) {
-                            // einzelnes Frame überspringen
-                        } finally {
-                            img.close()
-                        }
-                    }, jpegHandler)
-                    imageReader = reader
+                val reader = ensureImageReader()
+                vd.surface = reader.surface
+                try {
+                    // Erzwingt sofortiges SurfaceFlinger-Rebinding auf Pixel / Android 15–16
+                    vd.resize(width, height, dpi)
+                } catch (_: Throwable) {
                 }
-                vd.surface = imageReader?.surface
             } else {
-                vd.surface = encoderSurface
+                val encSurf = encoderSurface ?: return@post
+                vd.surface = encSurf
+                try {
+                    vd.resize(width, height, dpi)
+                } catch (_: Throwable) {
+                }
                 requestSyncFrame()
             }
         }
@@ -520,6 +600,8 @@ class VirtualDisplayEngine(
             imageReader = null
             codec = null
             encoderSurface = null
+            reusableRowBuf = null
+            reusableTightBuf = null
             encoderThread.quitSafely()
             jpegThread.quitSafely()
         }
@@ -913,7 +995,6 @@ class SecondaryTouchAccessibilityService : AccessibilityService() {
       summary: 'Startet zuerst den Rust-Hub (damit SPS/PPS nie verloren gehen!), dann VirtualDisplay & Desktop-Activity.',
       content: `package ${pkg}
 
-import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -976,7 +1057,12 @@ class HostStreamService : Service(), RemoteInputCallback {
         normY: Int,
         pressure: Int
     ) {
-        touchInjector?.handleRemoteTouch(action, pointerId, toolType, normX, normY, pressure)
+        if (SecondaryTouchAccessibilityService.isEnabled) {
+            touchInjector?.handleRemoteTouch(action, pointerId, toolType, normX, normY, pressure)
+        } else {
+            // Direkt-Touch im eigenen Desktop-Launcher ohne Bedienungshilfen!
+            onPresentationTouch?.invoke(action, normX, normY)
+        }
     }
 
     override fun onRemoteNav(navCommand: Int) {
@@ -1030,6 +1116,9 @@ class HostStreamService : Service(), RemoteInputCallback {
         @Volatile
         var activeEngine: VirtualDisplayEngine? = null
 
+        @Volatile
+        var onPresentationTouch: ((action: Int, normX: Int, normY: Int) -> Unit)? = null
+
         fun findLanIpAddress(): String {
             return try {
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "192.168.x.x"
@@ -1055,18 +1144,26 @@ class HostStreamService : Service(), RemoteInputCallback {
       name: 'MainActivity.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Pixel 9a Oberfläche mit Live-Frame-Zähler, Vordergrund-Launch für Display #2 und Touch-Freigabe.',
+      summary: 'Pixel 9a UI mit Safe-Area/Kamera-Cutout, App-Version, Eingeschränkte-Einstellungen-Shortcut, Direkt-Touch & Live-Diagnose.',
       content: `package ${pkg}
 
 import android.app.ActivityOptions
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.MotionEvent
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -1074,15 +1171,34 @@ import kotlinx.coroutines.delay
 class MainActivity : ComponentActivity() {
     private var activePresentation: SecondaryDesktopPresentation? = null
     private var presentedDisplayId: Int = -1
+    private var presentationStatus by mutableStateOf("Bereit")
+    private var touchDownTimeMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        val versionLabel = try {
+            val info = packageManager.getPackageInfo(packageName, 0)
+            "v\${info.versionName} (Build \${info.longVersionCode})"
+        } catch (_: Throwable) {
+            "v1.3.0"
+        }
+
+        HostStreamService.onPresentationTouch = { action, normX, normY ->
+            runOnUiThread {
+                dispatchDirectPresentationTouch(action, normX, normY)
+            }
+        }
 
         setContent {
             var running by remember { mutableStateOf(HostStreamService.isRunning) }
             var displayId by remember { mutableStateOf(HostStreamService.activeDisplayId) }
             var sentFrames by remember { mutableStateOf(0L) }
+            var jpegFrames by remember { mutableStateOf(0L) }
             var isJpegMode by remember { mutableStateOf(false) }
+            var engineError by remember { mutableStateOf("") }
             var touchEnabled by remember { mutableStateOf(SecondaryTouchAccessibilityService.isEnabled) }
             val localIp = remember { HostStreamService.findLanIpAddress() }
 
@@ -1092,10 +1208,11 @@ class MainActivity : ComponentActivity() {
                     displayId = HostStreamService.activeDisplayId
                     val engine = HostStreamService.activeEngine
                     sentFrames = engine?.sentFrames?.get() ?: 0L
+                    jpegFrames = engine?.jpegFrames?.get() ?: 0L
                     isJpegMode = engine?.isJpegMode ?: false
+                    engineError = engine?.lastError ?: ""
                     touchEnabled = SecondaryTouchAccessibilityService.isEnabled
 
-                    // Garantiert sofortiges Bild auf Display #2 via Activity-Presentation
                     val secDisplay = engine?.display
                     if (running && secDisplay != null && presentedDisplayId != secDisplay.displayId) {
                         showPresentationOnDisplay(secDisplay, "http://$localIp:${cfg.wsPort}")
@@ -1111,13 +1228,26 @@ class MainActivity : ComponentActivity() {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(24.dp),
+                            .safeDrawingPadding()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 20.dp, vertical = 16.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Text(
-                            text = "UltimateDisplay Host",
-                            style = MaterialTheme.typography.headlineMedium
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "UltimateDisplay Host",
+                                style = MaterialTheme.typography.headlineSmall
+                            )
+                            Text(
+                                text = versionLabel,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
 
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(
@@ -1137,11 +1267,24 @@ class MainActivity : ComponentActivity() {
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 if (running) {
+                                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                     Text(
-                                        text = "Display #$displayId · $sentFrames Frames gesendet · Modus: " +
+                                        text = "Display #$displayId · $sentFrames Frames ($jpegFrames JPEG) · Modus: " +
                                             if (isJpegMode) "HTTP-Browser (JPEG)" else "Hardware ${cfg.codec.toUpperCase()}",
                                         style = MaterialTheme.typography.bodySmall
                                     )
+                                    Text(
+                                        text = "Zweitbildschirm: $presentationStatus",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                    if (engineError.isNotBlank()) {
+                                        Text(
+                                            text = "Hinweis: $engineError",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.error
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1165,35 +1308,132 @@ class MainActivity : ComponentActivity() {
                         }
 
                         if (running && displayId > 0) {
-                            OutlinedButton(
-                                onClick = {
-                                    val secDisplay = HostStreamService.activeEngine?.display
-                                    if (secDisplay != null) {
-                                        showPresentationOnDisplay(secDisplay, "http://$localIp:${cfg.wsPort}")
-                                    }
-                                },
-                                modifier = Modifier.fillMaxWidth()
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Zweitbildschirm neu zeichnen (Display #$displayId)")
+                                OutlinedButton(
+                                    onClick = {
+                                        val secDisplay = HostStreamService.activeEngine?.display
+                                        if (secDisplay != null) {
+                                            showPresentationOnDisplay(secDisplay, "http://$localIp:${cfg.wsPort}")
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Desktop neu laden")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        HostStreamService.activeEngine?.setJpegMode(true)
+                                    },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Browser-JPEG aktivieren")
+                                }
                             }
                         }
 
-                        OutlinedButton(
-                            onClick = {
-                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text(
-                                if (touchEnabled)
-                                    "Touch-Steuerung aktiv (Bedienungshilfen)"
-                                else
-                                    "Touch-Steuerung in Bedienungshilfen aktivieren"
-                            )
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = if (touchEnabled)
+                                        "Touch-Steuerung (alle Apps): Aktiv"
+                                    else
+                                        "Touch-Steuerung freischalten (falls ausgegraut)",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Im eigenen Desktop-Launcher klappt Touch sofort. Für alle anderen Apps blockiert Android bei Sideload-APKs erst die Bedienungshilfen:",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        val intent = Intent(
+                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                            Uri.parse("package:$packageName")
+                                        )
+                                        startActivity(intent)
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("1. App-Info öffnen (oben rechts ⋮ → Eingeschränkte Einstellungen)")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        if (touchEnabled)
+                                            "2. Bedienungshilfen öffnen (aktiv)"
+                                        else
+                                            "2. Bedienungshilfen öffnen & UltimateDisplay aktivieren"
+                                    )
+                                }
+                            }
+                        }
+
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Apps auf dem Zweitbildschirm starten",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Tippe im Browser auf eine App im UltimateDisplay-Desktop. Damit Android beliebige Apps auf Display #2 erlaubt, in den Entwickleroptionen „Aktivitäten auf sekundärem Display erlauben“ einschalten:",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        try {
+                                            startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+                                        } catch (_: Throwable) {
+                                            startActivity(Intent(Settings.ACTION_SETTINGS))
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Entwickleroptionen öffnen")
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+    }
+
+    private fun dispatchDirectPresentationTouch(action: Int, normX: Int, normY: Int) {
+        val decorView = activePresentation?.window?.decorView ?: return
+        val w = decorView.width.toFloat()
+        val h = decorView.height.toFloat()
+        if (w <= 0f || h <= 0f) return
+
+        val x = (normX / 65535f) * w
+        val y = (normY / 65535f) * h
+        val now = SystemClock.uptimeMillis()
+        val motionAction = when (action) {
+            0 -> {
+                touchDownTimeMs = now
+                MotionEvent.ACTION_DOWN
+            }
+            1 -> MotionEvent.ACTION_MOVE
+            2 -> MotionEvent.ACTION_UP
+            else -> MotionEvent.ACTION_CANCEL
+        }
+        val ev = MotionEvent.obtain(touchDownTimeMs, now, motionAction, x, y, 0)
+        try {
+            decorView.dispatchTouchEvent(ev)
+        } finally {
+            ev.recycle()
         }
     }
 
@@ -1204,8 +1444,9 @@ class MainActivity : ComponentActivity() {
             pres.show()
             activePresentation = pres
             presentedDisplayId = display.displayId
-        } catch (_: Throwable) {
-            // Fallback auf eigenständige Activity
+            presentationStatus = "Desktop-Launcher aktiv (Display #\${display.displayId})"
+        } catch (e: Throwable) {
+            presentationStatus = "Fallback-Activity (\${e.javaClass.simpleName})"
             openDesktopActivity(display.displayId, lanUrl)
         }
     }
@@ -1236,6 +1477,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        HostStreamService.onPresentationTouch = null
         dismissPresentation()
         super.onDestroy()
     }
