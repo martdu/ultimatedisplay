@@ -3,25 +3,59 @@ package dev.ultimatedisplay.host
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
 import android.os.IBinder
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
+import java.net.ServerSocket
+import java.net.Socket
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class HostStreamService : Service(), RemoteInputCallback {
 
-    private var displayEngine: VirtualDisplayEngine? = null
-    private var touchInjector: TouchInjector? = null
+    private var ipcServerSocket: ServerSocket? = null
+    private var daemonSocket: Socket? = null
+    private var daemonCmdOut: DataOutputStream? = null
+    private val daemonWriteLock = Any()
+    private val serviceRunning = AtomicBoolean(false)
+    private var usbReceiverRegistered = false
+
+    private val usbReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == ACTION_USB_PERMISSION ||
+                intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED
+            ) {
+                attachUsbAccessoryIfPresent()
+            }
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
+        serviceRunning.set(true)
+        isRunning = true
+        daemonConnected = false
+        desktopStatus = "Starte Streaming-Hub…"
+        sentFrames.set(0)
+        jpegFrames.set(0)
         startForegroundNotification()
 
-        // WICHTIG: Rust-Hub ZUERST starten, damit der allererste SPS/PPS-Header nie verworfen wird!
+        // 1. Rust-Hub ZUERST starten (LAN :8764, Browser :8765, USB-C AOA v2)
         NativeBridge.startHostEngine(
             nativePort = 8764,
             wsPort = 8765,
@@ -29,28 +63,152 @@ class HostStreamService : Service(), RemoteInputCallback {
             callback = this
         )
 
-        val engine = VirtualDisplayEngine(this)
-        val displayId = engine.start()
-        displayEngine = engine
-        activeEngine = engine
-        activeDisplayId = displayId
-        isRunning = true
-
-        touchInjector = TouchInjector(
-            displayWidth = 1920,
-            displayHeight = 1200,
-            displayIdProvider = { engine.secondaryDisplayId }
-        )
-
+        // 2. USB-C AOA v2 Hotplug & sofortige Erkennung
+        val filter = IntentFilter().apply {
+            addAction(ACTION_USB_PERMISSION)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
+        }
+        registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
+        usbReceiverRegistered = true
         attachUsbAccessoryIfPresent()
+
+        // 3. Loopback-IPC-Server (127.0.0.1:18765) für den echten Android-Desktop-Daemon
+        startLoopbackIpcServer()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val manualPort = intent?.getIntExtra("manual_connect_port", -1)?.takeIf { it > 0 }
+        Thread({
+            val adb = LocalAdbManager.getInstance(applicationContext)
+            val res = adb.launchShellDesktopDaemon(
+                context = applicationContext,
+                width = 1920,
+                height = 1200,
+                dpi = 240,
+                ipcPort = IPC_PORT,
+                manualConnectPort = manualPort
+            ) { line ->
+                desktopStatus = line
+            }
+            if (res.isFailure) {
+                desktopStatus = "Fehler: ${res.exceptionOrNull()?.message ?: "WLAN-Debugging nicht verbunden"}"
+            }
+        }, "ud-daemon-launcher").start()
+        return START_STICKY
+    }
+
+    private fun startLoopbackIpcServer() {
+        Thread({
+            try {
+                val ss = ServerSocket(IPC_PORT, 4, InetAddress.getByName("127.0.0.1"))
+                ipcServerSocket = ss
+                while (serviceRunning.get()) {
+                    val client = ss.accept()
+                    client.tcpNoDelay = true
+                    handleDaemonConnection(client)
+                }
+            } catch (_: Throwable) {
+            }
+        }, "ud-ipc-accept").apply { isDaemon = true; start() }
+    }
+
+    private fun handleDaemonConnection(socket: Socket) {
+        try {
+            daemonSocket?.close()
+        } catch (_: Throwable) {
+        }
+        daemonSocket = socket
+        daemonCmdOut = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 8192))
+        daemonConnected = true
+
+        // Falls Browser bereits verbunden ist, sofort JPEG-Modus an den Daemon durchreichen
+        if (wantsJpegMode) {
+            sendDaemonSetJpeg(true)
+        }
+
+        val inStream = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
+        var directBuf = ByteBuffer.allocateDirect(512 * 1024)
+
+        try {
+            while (serviceRunning.get()) {
+                val frameType = inStream.readUnsignedByte()
+                when (frameType) {
+                    ShellDesktopDaemon.FRAME_H264 -> {
+                        val flags = inStream.readUnsignedByte()
+                        val codecId = inStream.readUnsignedByte()
+                        val ptsUs = inStream.readLong()
+                        val len = inStream.readInt()
+                        if (len <= 0 || len > 16 * 1024 * 1024) break
+                        val arr = ByteArray(len)
+                        inStream.readFully(arr)
+                        if (directBuf.capacity() < len) {
+                            directBuf = ByteBuffer.allocateDirect(len)
+                        }
+                        directBuf.clear()
+                        directBuf.put(arr)
+                        directBuf.flip()
+                        NativeBridge.pushEncodedFrame(
+                            directBuffer = directBuf,
+                            offset = 0,
+                            length = len,
+                            ptsUs = ptsUs,
+                            isKeyframe = (flags and 1) != 0,
+                            isCsd = (flags and 2) != 0,
+                            codecId = codecId
+                        )
+                        sentFrames.incrementAndGet()
+                    }
+                    ShellDesktopDaemon.FRAME_JPEG -> {
+                        val ptsUs = inStream.readLong()
+                        val len = inStream.readInt()
+                        if (len <= 0 || len > 16 * 1024 * 1024) break
+                        val arr = ByteArray(len)
+                        inStream.readFully(arr)
+                        NativeBridge.pushJpegFrame(arr, ptsUs)
+                        sentFrames.incrementAndGet()
+                        jpegFrames.incrementAndGet()
+                    }
+                    ShellDesktopDaemon.FRAME_STATUS -> {
+                        val len = inStream.readInt()
+                        if (len in 1..4096) {
+                            val arr = ByteArray(len)
+                            inStream.readFully(arr)
+                            desktopStatus = String(arr, Charsets.UTF_8)
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            daemonConnected = false
+            synchronized(daemonWriteLock) {
+                daemonCmdOut = null
+            }
+            try {
+                socket.close()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     private fun attachUsbAccessoryIfPresent() {
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
-        val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: return
+        val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: run {
+            usbAttached = false
+            return
+        }
         if (usbManager.hasPermission(accessory)) {
             val pfd = usbManager.openAccessory(accessory) ?: return
             NativeBridge.attachUsbFd(pfd.detachFd())
+            usbAttached = true
+        } else {
+            val permIntent = PendingIntent.getBroadcast(
+                this,
+                303,
+                Intent(ACTION_USB_PERMISSION).setPackage(packageName),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            )
+            usbManager.requestPermission(accessory, permIntent)
         }
     }
 
@@ -62,36 +220,96 @@ class HostStreamService : Service(), RemoteInputCallback {
         normY: Int,
         pressure: Int
     ) {
-        if (SecondaryTouchAccessibilityService.isEnabled) {
-            touchInjector?.handleRemoteTouch(action, pointerId, toolType, normX, normY, pressure)
-        } else {
-            // Direkt-Touch im eigenen Desktop-Launcher ohne Bedienungshilfen!
-            onPresentationTouch?.invoke(action, normX, normY)
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_TOUCH)
+                out.writeInt(action)
+                out.writeInt(pointerId)
+                out.writeInt(toolType)
+                out.writeInt(normX)
+                out.writeInt(normY)
+                out.writeInt(pressure)
+                out.flush()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     override fun onRemoteNav(navCommand: Int) {
-        val svc = SecondaryTouchAccessibilityService.instance ?: return
-        when (navCommand) {
-            1 -> svc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
-            2 -> svc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME)
-            3 -> svc.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS)
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_NAV)
+                out.writeInt(navCommand)
+                out.flush()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     override fun onRequestKeyframe() {
-        displayEngine?.requestSyncFrame()
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_KEYFRAME)
+                out.flush()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onSetJpegMode(enabled: Boolean) {
-        displayEngine?.setJpegMode(enabled)
+        wantsJpegMode = enabled
+        sendDaemonSetJpeg(enabled)
+    }
+
+    private fun sendDaemonSetJpeg(enabled: Boolean) {
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_SET_JPEG)
+                out.writeByte(if (enabled) 1 else 0)
+                out.flush()
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onDestroy() {
+        serviceRunning.set(false)
         isRunning = false
-        activeDisplayId = -1
-        activeEngine = null
-        displayEngine?.stop()
+        daemonConnected = false
+        usbAttached = false
+        desktopStatus = "Gestoppt"
+
+        synchronized(daemonWriteLock) {
+            try {
+                daemonCmdOut?.writeByte(ShellDesktopDaemon.CMD_SHUTDOWN)
+                daemonCmdOut?.flush()
+            } catch (_: Throwable) {
+            }
+            daemonCmdOut = null
+        }
+
+        if (usbReceiverRegistered) {
+            try {
+                unregisterReceiver(usbReceiver)
+            } catch (_: Throwable) {
+            }
+            usbReceiverRegistered = false
+        }
+
+        try {
+            daemonSocket?.close()
+            ipcServerSocket?.close()
+        } catch (_: Throwable) {
+        }
+
+        Thread({
+            LocalAdbManager.getInstance(applicationContext).stopDaemon()
+        }, "ud-daemon-stop").start()
+
         super.onDestroy()
     }
 
@@ -101,10 +319,10 @@ class HostStreamService : Service(), RemoteInputCallback {
         val channelId = "ultimatedisplay_stream"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
-            NotificationChannel(channelId, "Zweitbildschirm-Streaming", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(channelId, "Android Desktop-Streaming", NotificationManager.IMPORTANCE_LOW)
         )
         val notif = Notification.Builder(this, channelId)
-            .setContentTitle("UltimateDisplay aktiv")
+            .setContentTitle("UltimateDisplay Desktop aktiv")
             .setContentText("Browser: http://${findLanIpAddress()}:8765")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
@@ -112,17 +330,26 @@ class HostStreamService : Service(), RemoteInputCallback {
     }
 
     companion object {
+        const val IPC_PORT = 18765
+        private const val ACTION_USB_PERMISSION = "dev.ultimatedisplay.host.USB_PERMISSION"
+
         @Volatile
         var isRunning: Boolean = false
 
         @Volatile
-        var activeDisplayId: Int = -1
+        var daemonConnected: Boolean = false
 
         @Volatile
-        var activeEngine: VirtualDisplayEngine? = null
+        var wantsJpegMode: Boolean = false
 
         @Volatile
-        var onPresentationTouch: ((action: Int, normX: Int, normY: Int) -> Unit)? = null
+        var usbAttached: Boolean = false
+
+        @Volatile
+        var desktopStatus: String = "Bereit"
+
+        val sentFrames = AtomicLong(0)
+        val jpegFrames = AtomicLong(0)
 
         fun findLanIpAddress(): String {
             return try {

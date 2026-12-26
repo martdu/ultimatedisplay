@@ -258,7 +258,7 @@ class SecondaryDesktopActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val lanUrl = intent.getStringExtra("lan_url") ?: "http://${HostStreamService.findLanIpAddress()}:8765"
-        val targetDisplayId = display?.displayId ?: intent.getIntExtra("display_id", HostStreamService.activeDisplayId)
+        val targetDisplayId = display?.displayId ?: intent.getIntExtra("display_id", 0)
         val built = SecondaryDesktopUi.build(this, targetDisplayId, lanUrl)
         handles = built
         setContentView(built.root)

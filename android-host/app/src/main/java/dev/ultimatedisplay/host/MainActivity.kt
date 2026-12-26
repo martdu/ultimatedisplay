@@ -1,16 +1,16 @@
 package dev.ultimatedisplay.host
 
-import android.app.ActivityOptions
+import android.Manifest
 import android.content.Intent
-import android.net.Uri
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
-import android.os.SystemClock
 import android.provider.Settings
-import android.view.MotionEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -19,58 +19,77 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
-    private var activePresentation: SecondaryDesktopPresentation? = null
-    private var presentedDisplayId: Int = -1
-    private var presentationStatus by mutableStateOf("Bereit")
-    private var touchDownTimeMs: Long = 0L
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED
+        ) {
+            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
         val versionLabel = try {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v${info.versionName} (Build ${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v1.3.0"
-        }
-
-        HostStreamService.onPresentationTouch = { action, normX, normY ->
-            runOnUiThread {
-                dispatchDirectPresentationTouch(action, normX, normY)
-            }
+            "v2.0.0"
         }
 
         setContent {
+            val scope = rememberCoroutineScope()
+            val adbManager = remember { LocalAdbManager.getInstance(applicationContext) }
+
             var running by remember { mutableStateOf(HostStreamService.isRunning) }
-            var displayId by remember { mutableStateOf(HostStreamService.activeDisplayId) }
+            var daemonConnected by remember { mutableStateOf(HostStreamService.daemonConnected) }
+            var usbAttached by remember { mutableStateOf(HostStreamService.usbAttached) }
             var sentFrames by remember { mutableStateOf(0L) }
             var jpegFrames by remember { mutableStateOf(0L) }
-            var isJpegMode by remember { mutableStateOf(false) }
-            var engineError by remember { mutableStateOf("") }
-            var touchEnabled by remember { mutableStateOf(SecondaryTouchAccessibilityService.isEnabled) }
+            var wantsJpeg by remember { mutableStateOf(false) }
+            var statusText by remember { mutableStateOf(HostStreamService.desktopStatus) }
+            var pairingStatus by remember {
+                mutableStateOf(
+                    if (adbManager.hasPairedBefore(applicationContext))
+                        "Bereits gekoppelt ✓"
+                    else
+                        "Noch nicht gekoppelt"
+                )
+            }
+
+            var manualPortText by remember { mutableStateOf("") }
+            var manualCodeText by remember { mutableStateOf("") }
+            var showManualPair by remember { mutableStateOf(false) }
             val localIp = remember { HostStreamService.findLanIpAddress() }
 
             LaunchedEffect(Unit) {
                 while (true) {
                     running = HostStreamService.isRunning
-                    displayId = HostStreamService.activeDisplayId
-                    val engine = HostStreamService.activeEngine
-                    sentFrames = engine?.sentFrames?.get() ?: 0L
-                    jpegFrames = engine?.jpegFrames?.get() ?: 0L
-                    isJpegMode = engine?.isJpegMode ?: false
-                    engineError = engine?.lastError ?: ""
-                    touchEnabled = SecondaryTouchAccessibilityService.isEnabled
+                    daemonConnected = HostStreamService.daemonConnected
+                    usbAttached = HostStreamService.usbAttached
+                    sentFrames = HostStreamService.sentFrames.get()
+                    jpegFrames = HostStreamService.jpegFrames.get()
+                    wantsJpeg = HostStreamService.wantsJpegMode
+                    statusText = HostStreamService.desktopStatus
 
-                    val secDisplay = engine?.display
-                    if (running && secDisplay != null && presentedDisplayId != secDisplay.displayId) {
-                        showPresentationOnDisplay(secDisplay, "http://$localIp:8765")
-                    } else if (!running && activePresentation != null) {
-                        dismissPresentation()
+                    val latestPair = PairingNotificationHelper.lastPairingStatus
+                    if (latestPair.isNotBlank()) {
+                        pairingStatus = latestPair
+                    } else if (adbManager.hasPairedBefore(applicationContext)) {
+                        pairingStatus = "Bereits gekoppelt ✓"
                     }
                     delay(400L)
                 }
@@ -102,6 +121,7 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        // Verbindungs- & Live-Status-Karte
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(
                                 modifier = Modifier.padding(16.dp),
@@ -116,136 +136,74 @@ class MainActivity : ComponentActivity() {
                                     style = MaterialTheme.typography.titleMedium
                                 )
                                 Text(
-                                    text = "Tablet-App (LAN): $localIp:8764",
+                                    text = "Tablet-App (LAN): $localIp:8764 · USB-C: " +
+                                        if (usbAttached) "Verbunden" else "Bereit",
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                                Text(
+                                    text = "Status: $statusText",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (daemonConnected)
+                                        MaterialTheme.colorScheme.primary
+                                    else
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                                 if (running) {
-                                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                     Text(
-                                        text = "Display #$displayId · $sentFrames Frames ($jpegFrames JPEG) · Modus: " +
-                                            if (isJpegMode) "HTTP-Browser (JPEG)" else "Hardware H264",
+                                        text = "$sentFrames Frames gesendet ($jpegFrames JPEG) · Modus: " +
+                                            if (wantsJpeg) "HTTP-Browser (JPEG)" else "Hardware H264 (USB-C / Tablet)",
                                         style = MaterialTheme.typography.bodySmall
                                     )
-                                    Text(
-                                        text = "Zweitbildschirm: $presentationStatus",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.secondary
-                                    )
-                                    if (engineError.isNotBlank()) {
-                                        Text(
-                                            text = "Hinweis: $engineError",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.error
-                                        )
-                                    }
                                 }
                             }
                         }
 
+                        // Hauptschalter: Echter Android-Desktop-Modus
                         Button(
                             onClick = {
                                 val intent = Intent(this@MainActivity, HostStreamService::class.java)
                                 if (!running) {
-                                    dismissPresentation()
                                     startForegroundService(intent)
                                     running = true
                                 } else {
-                                    dismissPresentation()
                                     stopService(intent)
                                     running = false
                                 }
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
-                            Text(if (running) "Zweitbildschirm stoppen" else "Zweitbildschirm starten")
+                            Text(
+                                if (running)
+                                    "Android-Desktop stoppen"
+                                else
+                                    "Echten Android-Desktop starten"
+                            )
                         }
 
-                        if (running && displayId > 0) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = {
-                                        val secDisplay = HostStreamService.activeEngine?.display
-                                        if (secDisplay != null) {
-                                            showPresentationOnDisplay(secDisplay, "http://$localIp:8765")
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Desktop neu laden")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        HostStreamService.activeEngine?.setJpegMode(true)
-                                    },
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Browser-JPEG aktivieren")
-                                }
-                            }
-                        }
-
+                        // Integrierte WLAN-Debugging-Kopplung (ohne Shizuku-App!)
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(
                                 modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = if (touchEnabled)
-                                        "Touch-Steuerung (alle Apps): Aktiv"
-                                    else
-                                        "Touch-Steuerung freischalten (falls ausgegraut)",
+                                    text = "Integrierte Desktop-Freigabe (ohne Shizuku, ohne Root)",
                                     style = MaterialTheme.typography.titleSmall
                                 )
                                 Text(
-                                    text = "Im eigenen Desktop-Launcher klappt Touch sofort. Für alle anderen Apps blockiert Android bei Sideload-APKs erst die Bedienungshilfen:",
+                                    text = "Kopplungsstatus: $pairingStatus",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                Text(
+                                    text = "Einmalig koppeln: Tippe unten auf „Kopplung starten“, aktiviere in den Entwickleroptionen „WLAN-Debugging“ → „Gerät mit Pairing-Code koppeln“, ziehe die Benachrichtigungsleiste herunter und gib den 6-stelligen Code direkt in der UltimateDisplay-Meldung ein.",
                                     style = MaterialTheme.typography.bodySmall
                                 )
-                                OutlinedButton(
-                                    onClick = {
-                                        val intent = Intent(
-                                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                                            Uri.parse("package:$packageName")
-                                        )
-                                        startActivity(intent)
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("1. App-Info öffnen (oben rechts ⋮ → Eingeschränkte Einstellungen)")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                    },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text(
-                                        if (touchEnabled)
-                                            "2. Bedienungshilfen öffnen (aktiv)"
-                                        else
-                                            "2. Bedienungshilfen öffnen & UltimateDisplay aktivieren"
-                                    )
-                                }
-                            }
-                        }
 
-                        Card(modifier = Modifier.fillMaxWidth()) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = "Apps auf dem Zweitbildschirm starten",
-                                    style = MaterialTheme.typography.titleSmall
-                                )
-                                Text(
-                                    text = "Tippe im Browser auf eine App im UltimateDisplay-Desktop. Damit Android beliebige Apps auf Display #2 erlaubt, in den Entwickleroptionen „Aktivitäten auf sekundärem Display erlauben“ einschalten:",
-                                    style = MaterialTheme.typography.bodySmall
-                                )
                                 OutlinedButton(
                                     onClick = {
+                                        PairingNotificationHelper.startPairingSearchAndNotify(this@MainActivity)
                                         try {
                                             startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
                                         } catch (_: Throwable) {
@@ -254,84 +212,79 @@ class MainActivity : ComponentActivity() {
                                     },
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Text("Entwickleroptionen öffnen")
+                                    Text("1. Kopplung starten & Entwickleroptionen öffnen")
                                 }
+
+                                TextButton(
+                                    onClick = { showManualPair = !showManualPair },
+                                    modifier = Modifier.align(Alignment.End)
+                                ) {
+                                    Text(if (showManualPair) "Manuelle Eingabe ausblenden" else "Port & Code manuell eingeben (Splitscreen)")
+                                }
+
+                                if (showManualPair) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        OutlinedTextField(
+                                            value = manualPortText,
+                                            onValueChange = { manualPortText = it.filter { c -> c.isDigit() } },
+                                            label = { Text("Pairing-Port") },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        OutlinedTextField(
+                                            value = manualCodeText,
+                                            onValueChange = { manualCodeText = it.filter { c -> c.isDigit() }.take(6) },
+                                            label = { Text("6-stell. Code") },
+                                            singleLine = true,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            val p = manualPortText.toIntOrNull() ?: -1
+                                            val c = manualCodeText
+                                            pairingStatus = "Koppelt mit 127.0.0.1:$p…"
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    adbManager.pairLocal(applicationContext, p, c)
+                                                }
+                                                pairingStatus = if (res.isSuccess) {
+                                                    "Erfolgreich gekoppelt! Jetzt oben „Echten Android-Desktop starten“ tippen."
+                                                } else {
+                                                    "Fehler: ${res.exceptionOrNull()?.message}"
+                                                }
+                                            }
+                                        },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Manuell koppeln")
+                                    }
+                                }
+                            }
+                        }
+
+                        // Hinweis zu USB-C & Touch
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Touch, Maus & USB-C automatisch aktiv",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Text(
+                                    text = "Über den integrierten Shell-Desktop-Daemon funktionieren Touch, Mausklicks, Taskleiste, freie Fenster und Zurück/Home komplett ohne Bedienungshilfen. Für USB-C einfach Pixel 9a & Tablet per Kabel verbinden — der Stream schaltet sofort mit Hardware-H.264 durch.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
                             }
                         }
                     }
                 }
             }
         }
-    }
-
-    private fun dispatchDirectPresentationTouch(action: Int, normX: Int, normY: Int) {
-        val decorView = activePresentation?.window?.decorView ?: return
-        val w = decorView.width.toFloat()
-        val h = decorView.height.toFloat()
-        if (w <= 0f || h <= 0f) return
-
-        val x = (normX / 65535f) * w
-        val y = (normY / 65535f) * h
-        val now = SystemClock.uptimeMillis()
-        val motionAction = when (action) {
-            0 -> {
-                touchDownTimeMs = now
-                MotionEvent.ACTION_DOWN
-            }
-            1 -> MotionEvent.ACTION_MOVE
-            2 -> MotionEvent.ACTION_UP
-            else -> MotionEvent.ACTION_CANCEL
-        }
-        val ev = MotionEvent.obtain(touchDownTimeMs, now, motionAction, x, y, 0)
-        try {
-            decorView.dispatchTouchEvent(ev)
-        } finally {
-            ev.recycle()
-        }
-    }
-
-    private fun showPresentationOnDisplay(display: android.view.Display, lanUrl: String) {
-        dismissPresentation()
-        try {
-            val pres = SecondaryDesktopPresentation(this, display, lanUrl)
-            pres.show()
-            activePresentation = pres
-            presentedDisplayId = display.displayId
-            presentationStatus = "Desktop-Launcher aktiv (Display #${display.displayId})"
-        } catch (e: Throwable) {
-            presentationStatus = "Fallback-Activity (${e.javaClass.simpleName})"
-            openDesktopActivity(display.displayId, lanUrl)
-        }
-    }
-
-    private fun dismissPresentation() {
-        try {
-            activePresentation?.dismiss()
-        } catch (_: Throwable) {
-            // ignore
-        } finally {
-            activePresentation = null
-            presentedDisplayId = -1
-        }
-    }
-
-    private fun openDesktopActivity(displayId: Int, lanUrl: String) {
-        val intent = Intent(this, SecondaryDesktopActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
-            putExtra("lan_url", lanUrl)
-            putExtra("display_id", displayId)
-        }
-        try {
-            val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-            startActivity(intent, opts.toBundle())
-        } catch (_: Throwable) {
-            // ignore
-        }
-    }
-
-    override fun onDestroy() {
-        HostStreamService.onPresentationTouch = null
-        dismissPresentation()
-        super.onDestroy()
     }
 }
