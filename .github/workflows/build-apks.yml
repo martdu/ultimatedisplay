@@ -4,9 +4,23 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+  schedule:
+    # Alle 5 Tage den Signatur-Keystore im Cache auffrischen, damit direkte App-Updates dauerhaft funktionieren
+    - cron: '0 4 */5 * *'
 
 jobs:
+  keep-keystore-alive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Signatur-Keystore-Cache auffrischen
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/ultimatedisplay.jks
+          key: ud-stable-signing-keystore-v1
+
   build-apks:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -20,6 +34,47 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Stabilen Signatur-Keystore aus Cache wiederherstellen
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/ultimatedisplay.jks
+          key: ud-stable-signing-keystore-v1
+
+      - name: Stabilen Signatur-Keystore für einfache Updates vorbereiten
+        env:
+          UD_KEYSTORE_BASE64: ${{ secrets.UD_KEYSTORE_BASE64 }}
+          UD_KEYSTORE_PASS: ${{ secrets.UD_KEYSTORE_PASS }}
+          UD_KEY_ALIAS: ${{ secrets.UD_KEY_ALIAS }}
+          UD_KEY_PASS: ${{ secrets.UD_KEY_PASS }}
+        run: |
+          mkdir -p "$HOME/.android"
+          KEYSTORE="$HOME/.android/ultimatedisplay.jks"
+          STORE_PASS="${UD_KEYSTORE_PASS:-ultimatedisplay-update-key}"
+          KEY_ALIAS="${UD_KEY_ALIAS:-ultimatedisplay}"
+          KEY_PASS="${UD_KEY_PASS:-$STORE_PASS}"
+
+          if [ -n "${UD_KEYSTORE_BASE64:-}" ]; then
+            echo "$UD_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+            echo "Dauerhafter Signatur-Keystore aus GitHub Secret geladen."
+          elif [ -f "$KEYSTORE" ]; then
+            echo "Stabiler Signatur-Keystore aus Cache wiederhergestellt — direkte Updates aktiv."
+          else
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE" \
+              -storepass "$STORE_PASS" \
+              -alias "$KEY_ALIAS" \
+              -keypass "$KEY_PASS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=UltimateDisplay, OU=Android, O=UltimateDisplay, L=Local, ST=Local, C=DE"
+            echo "Neuen stabilen Signatur-Keystore erzeugt (wird für alle künftigen Updates wiederverwendet)."
+          fi
+
+          echo "UD_KEYSTORE_PATH=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "UD_KEYSTORE_PASS=$STORE_PASS" >> "$GITHUB_ENV"
+          echo "UD_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "UD_KEY_PASS=$KEY_PASS" >> "$GITHUB_ENV"
+          keytool -list -keystore "$KEYSTORE" -storepass "$STORE_PASS" -alias "$KEY_ALIAS" | grep -i "SHA-256" || true
 
       - name: Rust Toolchain & Android ARM64 Target einrichten
         uses: dtolnay/rust-toolchain@stable
@@ -50,11 +105,11 @@ jobs:
 
       - name: Host-APK (Pixel 9a) bauen
         working-directory: android-host
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug -PudVersionCode=$((100 + ${{ github.run_number }})) --no-daemon
 
       - name: Receiver-APK (OnePlus Pad 3) bauen
         working-directory: android-receiver
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug -PudVersionCode=$((100 + ${{ github.run_number }})) --no-daemon
 
       - name: Host-APK (Pixel 9a) als Artifact bereitstellen
         uses: actions/upload-artifact@v4

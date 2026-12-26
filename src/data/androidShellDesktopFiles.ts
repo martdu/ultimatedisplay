@@ -594,7 +594,9 @@ import java.io.DataOutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Minimaler Context für app_process (UID 2000 = com.android.shell),
@@ -634,12 +636,15 @@ object ShellDesktopDaemon {
     const val CMD_SET_JPEG = 3
     const val CMD_KEYFRAME = 4
     const val CMD_SHUTDOWN = 5
+    const val CMD_RECONFIG = 6
 
     private val running = AtomicBoolean(true)
     private val jpegMode = AtomicBoolean(false)
     private val framesSent = AtomicBoolean(false)
     private val fallbackActive = AtomicBoolean(false)
+    private val captureGen = AtomicInteger(0)
     private val writeLock = Any()
+    private val captureLock = Any()
 
     private var outStream: DataOutputStream? = null
     private var codec: MediaCodec? = null
@@ -649,11 +654,19 @@ object ShellDesktopDaemon {
     private var desktopDisplayId: Int = -1
     private var createdOverlayDisplay = false
 
-    private var capWidth = 1920
-    private var capHeight = 1080
-    private var capDpi = 180
+    private var sharedEncoderHandler: Handler? = null
+    private var sharedJpegHandler: Handler? = null
+
+    @Volatile private var capWidth = 1920
+    @Volatile private var capHeight = 1200
+    @Volatile private var capDpi = 240
+    @Volatile private var capFps = 60
+    @Volatile private var jpegQuality = 80
+    @Volatile private var bitrateBps = 24_000_000
+
     private var lastJpegMs = 0L
-    private val jpegBaos = ByteArrayOutputStream(96 * 1024)
+    private val jpegBaos = ByteArrayOutputStream(256 * 1024)
+    private var reusableBitmap: Bitmap? = null
     private var reusableRowBuf: ByteArray? = null
     private var reusableTightBuf: ByteBuffer? = null
     private var touchDownTimeMs = 0L
@@ -671,8 +684,12 @@ object ShellDesktopDaemon {
         val socket = Socket()
         try {
             socket.tcpNoDelay = true
+            try {
+                socket.sendBufferSize = 512 * 1024
+            } catch (_: Throwable) {
+            }
             socket.connect(InetSocketAddress("127.0.0.1", ipcPort), 5000)
-            outStream = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 128 * 1024))
+            outStream = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 256 * 1024))
             val inStream = DataInputStream(BufferedInputStream(socket.getInputStream()))
 
             sendStatus("Shell-Daemon verbunden (UID \${Process.myUid()})")
@@ -699,45 +716,24 @@ object ShellDesktopDaemon {
                 return
             }
 
-            sendStatus("Android-Desktop aktiv auf Display #\${desktopDisplayId}")
+            sendStatus("Android-Desktop aktiv: \${capWidth}x\${capHeight} @ \${capDpi} DPI (Display #\${desktopDisplayId})")
 
-            // 3. Input- & Steuer-Rückkanal vom Rust-Hub starten
-            val cmdThread = Thread({ readCommandsLoop(inStream) }, "ud-daemon-cmd")
-            cmdThread.isDaemon = true
-            cmdThread.start()
-
-            // 4. Mirror-Capture von desktopDisplayId starten (Hardware H.264 + JPEG)
+            // 3. Dedicated Capture-Threads initialisieren
             val encoderThread = HandlerThread("ud-shell-enc").apply { start() }
             val encoderHandler = Handler(encoderThread.looper)
             val jpegThread = HandlerThread("ud-shell-jpg").apply { start() }
             val jpegHandler = Handler(jpegThread.looper)
+            sharedEncoderHandler = encoderHandler
+            sharedJpegHandler = jpegHandler
 
-            val mirrorStarted = startMirrorCapture(desktopDisplayId, encoderHandler, jpegHandler)
-            if (mirrorStarted) {
-                sendStatus("Desktop-Stream aktiv (Display #\${desktopDisplayId}, H.264/JPEG)")
-                // Watchdog: Falls Android 15/16 auf dem Mirror-Display nach 2,5s kein Frame liefert,
-                // automatisch auf direkten 64-Bit-SurfaceFlinger-Capture umschalten.
-                jpegHandler.postDelayed({
-                    if (running.get() && !framesSent.get() && fallbackActive.compareAndSet(false, true)) {
-                        sendStatus("Mirror liefert 0 Frames — schalte auf direkten SF-Capture um…")
-                        try {
-                            mirrorVirtualDisplay?.release()
-                            mirrorVirtualDisplay = null
-                        } catch (_: Throwable) {
-                        }
-                        Thread({ runScreencapFallbackLoop(desktopDisplayId) }, "ud-sf-fallback").apply {
-                            isDaemon = true
-                            start()
-                        }
-                    }
-                }, 2500L)
-                Looper.loop()
-            } else {
-                // Garantierter Notfall-Fallback via screencap -d <sfId> (funktioniert auf JEDEM Android 15/16)
-                fallbackActive.set(true)
-                sendStatus("Nutze direkten Display-#\${desktopDisplayId} Frame-Capture…")
-                runScreencapFallbackLoop(desktopDisplayId)
-            }
+            // 4. Input- & Steuer-Rückkanal vom Rust-Hub starten
+            val cmdThread = Thread({ readCommandsLoop(inStream) }, "ud-daemon-cmd")
+            cmdThread.isDaemon = true
+            cmdThread.start()
+
+            // 5. Mirror-Capture von desktopDisplayId starten (Hardware H.264 + Full-Res 60fps JPEG)
+            launchCapturePipeline(desktopDisplayId, encoderHandler, jpegHandler)
+            Looper.loop()
         } catch (t: Throwable) {
             sendStatus("Daemon-Fehler: \${t.javaClass.simpleName}: \${t.message}")
             t.printStackTrace()
@@ -747,6 +743,140 @@ object ShellDesktopDaemon {
                 socket.close()
             } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun launchCapturePipeline(
+        targetDisplayId: Int,
+        encoderHandler: Handler,
+        jpegHandler: Handler
+    ) {
+        val myGen = captureGen.incrementAndGet()
+        framesSent.set(false)
+        fallbackActive.set(false)
+
+        val mirrorStarted = synchronized(captureLock) {
+            startMirrorCapture(targetDisplayId, encoderHandler, jpegHandler)
+        }
+        if (mirrorStarted) {
+            sendStatus("Stream aktiv: \${capWidth}x\${capHeight} @ \${capDpi} DPI (Display #$targetDisplayId)")
+            jpegHandler.postDelayed({
+                if (running.get() && captureGen.get() == myGen && !framesSent.get() && fallbackActive.compareAndSet(false, true)) {
+                    sendStatus("Schalte auf schnellen Direkt-Capture um (\${capWidth}x\${capHeight})…")
+                    synchronized(captureLock) {
+                        try {
+                            mirrorVirtualDisplay?.release()
+                            mirrorVirtualDisplay = null
+                        } catch (_: Throwable) {
+                        }
+                    }
+                    Thread({ runScreencapFallbackLoop(targetDisplayId, myGen) }, "ud-sf-fallback-$myGen").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            }, 2200L)
+        } else {
+            fallbackActive.set(true)
+            sendStatus("Direkt-Capture aktiv: \${capWidth}x\${capHeight} (Display #$targetDisplayId)")
+            Thread({ runScreencapFallbackLoop(targetDisplayId, myGen) }, "ud-sf-fallback-$myGen").apply {
+                isDaemon = true
+                start()
+            }
+        }
+    }
+
+    private fun releaseCaptureResources() {
+        synchronized(captureLock) {
+            try {
+                mirrorVirtualDisplay?.release()
+            } catch (_: Throwable) {
+            }
+            mirrorVirtualDisplay = null
+            try {
+                imageReader?.close()
+            } catch (_: Throwable) {
+            }
+            imageReader = null
+            try {
+                codec?.stop()
+                codec?.release()
+            } catch (_: Throwable) {
+            }
+            codec = null
+            try {
+                encoderSurface?.release()
+            } catch (_: Throwable) {
+            }
+            encoderSurface = null
+        }
+    }
+
+    private fun handleReconfig(
+        reqWidth: Int,
+        reqHeight: Int,
+        reqDpi: Int,
+        reqFps: Int,
+        reqQuality: Int,
+        reqBitrateMbps: Int
+    ) {
+        val newW = (((reqWidth.coerceIn(800, 3840) + 4) / 8) * 8)
+        val newH = (((reqHeight.coerceIn(600, 2400) + 4) / 8) * 8)
+        val newDpi = if (reqDpi in 120..480) reqDpi else ((newW / 1920f) * 210f).toInt().coerceIn(160, 420)
+        val newFps = reqFps.coerceIn(30, 120)
+        val newQ = if (reqQuality in 40..95) reqQuality else jpegQuality
+        val autoBitrateMbps = when {
+            newW >= 3200 -> 36
+            newW >= 2400 -> 28
+            else -> 20
+        }
+        val newBitrate = (if (reqBitrateMbps in 4..50) reqBitrateMbps else autoBitrateMbps) * 1_000_000
+
+        val resChanged = (newW != capWidth || newH != capHeight || newDpi != capDpi)
+        val bitrateChanged = (newBitrate != bitrateBps)
+        jpegQuality = newQ
+        capFps = newFps
+        bitrateBps = newBitrate
+
+        if (!resChanged) {
+            if (bitrateChanged) {
+                try {
+                    val b = Bundle().apply {
+                        putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, bitrateBps)
+                    }
+                    codec?.setParameters(b)
+                } catch (_: Throwable) {
+                }
+            }
+            sendStatus("Qualität aktualisiert: \${capWidth}x\${capHeight} · Q=$jpegQuality% · \${bitrateBps / 1_000_000} Mbit/s")
+            return
+        }
+
+        val encH = sharedEncoderHandler ?: return
+        val jpgH = sharedJpegHandler ?: return
+        val oldDisplayId = desktopDisplayId
+
+        sendStatus("Ändere Desktop-Auflösung auf \${newW}x\${newH} @ \${newDpi} DPI…")
+        captureGen.incrementAndGet()
+        releaseCaptureResources()
+
+        capWidth = newW
+        capHeight = newH
+        capDpi = newDpi
+
+        if (createdOverlayDisplay) {
+            execCmd("settings put global overlay_display_devices \${capWidth}x\${capHeight}/\${capDpi}")
+            val nextId = waitForSecondaryDisplayAfter(oldDisplayId, 4000L)
+            if (nextId > 0) {
+                desktopDisplayId = nextId
+            }
+        } else if (desktopDisplayId > 0) {
+            execCmd("wm size \${capWidth}x\${capHeight} -d \${desktopDisplayId}")
+            execCmd("wm density \${capDpi} -d \${desktopDisplayId}")
+        }
+
+        if (desktopDisplayId > 0) {
+            launchCapturePipeline(desktopDisplayId, encH, jpgH)
         }
     }
 
@@ -774,18 +904,18 @@ object ShellDesktopDaemon {
             if (jpegMode.get() && initialSurface !== imageReader?.surface) {
                 val ir = ensureImageReader(jpegHandler)
                 vd.surface = ir.surface
-                try {
-                    vd.resize(capWidth, capHeight, capDpi)
-                } catch (_: Throwable) {
-                }
             }
-            // Nach 400ms einen Resize-Impuls senden, damit SurfaceFlinger sofort ein Frame liefert
             jpegHandler.postDelayed({
                 try {
-                    mirrorVirtualDisplay?.resize(capWidth, capHeight, capDpi)
+                    val activeVd = mirrorVirtualDisplay ?: return@postDelayed
+                    val surf = if (jpegMode.get()) imageReader?.surface else encoderSurface
+                    if (surf != null) {
+                        activeVd.surface = null
+                        activeVd.surface = surf
+                    }
                 } catch (_: Throwable) {
                 }
-            }, 400L)
+            }, 350L)
             return true
         }
 
@@ -914,24 +1044,39 @@ object ShellDesktopDaemon {
         try {
             val fmt = MediaFormat.createVideoFormat(mime, capWidth, capHeight).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, ${Math.round(cfg.bitrateMbps * 1_000_000)})
-                setInteger(MediaFormat.KEY_FRAME_RATE, ${cfg.fps})
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, capFps)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, capFps.coerceAtLeast(60))
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
+                setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 80_000)
             }
             mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (_: Throwable) {
             val fmt = MediaFormat.createVideoFormat(mime, capWidth, capHeight).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                setInteger(MediaFormat.KEY_BIT_RATE, ${Math.round(cfg.bitrateMbps * 1_000_000)})
-                setInteger(MediaFormat.KEY_FRAME_RATE, ${cfg.fps})
+                setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+                setInteger(MediaFormat.KEY_FRAME_RATE, capFps.coerceAtMost(60))
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             }
             mc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         }
         mc.start()
         return mc
+    }
+
+    private fun obtainReusableBitmap(w: Int, h: Int): Bitmap {
+        val existing = reusableBitmap
+        if (existing != null && !existing.isRecycled && existing.width == w && existing.height == h) {
+            return existing
+        }
+        try {
+            existing?.recycle()
+        } catch (_: Throwable) {
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { reusableBitmap = it }
     }
 
     private fun ensureImageReader(handler: Handler): ImageReader {
@@ -946,7 +1091,8 @@ object ShellDesktopDaemon {
 
             try {
                 val now = SystemClock.uptimeMillis()
-                if (now - lastJpegMs < 33L) return@setOnImageAvailableListener
+                val minInterval = (1000L / capFps.coerceIn(30, 60)).coerceAtLeast(16L)
+                if (now - lastJpegMs < minInterval) return@setOnImageAvailableListener
                 lastJpegMs = now
 
                 val plane = img.planes[0]
@@ -958,7 +1104,8 @@ object ShellDesktopDaemon {
                 val imgH = img.height
                 val rowBytes = imgW * pixelStride
 
-                val bmp = Bitmap.createBitmap(imgW, imgH, Bitmap.Config.ARGB_8888)
+                // Zero-GC & volle native Client-Auflösung (bis 4K, kein 1280px-Downscale!)
+                val bmp = obtainReusableBitmap(imgW, imgH)
                 if (rowStride == rowBytes && buffer.remaining() >= rowBytes * imgH) {
                     bmp.copyPixelsFromBuffer(buffer)
                 } else {
@@ -980,20 +1127,9 @@ object ShellDesktopDaemon {
                     bmp.copyPixelsFromBuffer(tight)
                 }
 
-                val targetW = imgW.coerceAtMost(1280)
-                val targetH = ((imgH.toLong() * targetW) / imgW).toInt().coerceAtLeast(1)
-                val scaled = if (targetW != imgW) {
-                    Bitmap.createScaledBitmap(bmp, targetW, targetH, false)
-                } else {
-                    bmp
-                }
                 jpegBaos.reset()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 74, jpegBaos)
-                val bytes = jpegBaos.toByteArray()
-                if (scaled !== bmp) scaled.recycle()
-                bmp.recycle()
-
-                sendJpegFrame(now * 1000L, bytes)
+                bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, jpegBaos)
+                sendJpegFrame(now * 1000L, jpegBaos.toByteArray())
             } catch (_: Throwable) {
             } finally {
                 img.close()
@@ -1009,43 +1145,63 @@ object ShellDesktopDaemon {
             val out = proc.inputStream.bufferedReader().readText()
             proc.waitFor()
             val ids = Regex("""Display\\s+(\\d+)""").findAll(out).map { it.groupValues[1] }.toList()
-            // Das erste Display ist das interne Smartphone-Display; das letzte ist das neue Overlay-Display
             if (ids.size >= 2) return ids.last()
         } catch (_: Throwable) {
         }
         return logicalDisplayId.toString()
     }
 
-    private fun runScreencapFallbackLoop(targetDisplayId: Int) {
-        val baos = ByteArrayOutputStream(128 * 1024)
+    private fun runScreencapFallbackLoop(targetDisplayId: Int, myGen: Int) {
+        val baos = ByteArrayOutputStream(256 * 1024)
         val sfId = resolveSurfaceFlingerSecondaryId(targetDisplayId)
-        sendStatus("Direkt-Capture aktiv (SF-Display $sfId)")
-        while (running.get()) {
+        sendStatus("Direkt-Capture aktiv: \${capWidth}x\${capHeight} (SF-Display $sfId)")
+        var rawSupported = true
+        while (running.get() && captureGen.get() == myGen) {
             try {
+                if (rawSupported) {
+                    // Schnelles RAW-RGBA ohne langsames PNG-Deflate (4-6x schneller!)
+                    val proc = ProcessBuilder("screencap", "-d", sfId).start()
+                    val raw = proc.inputStream.readBytes()
+                    proc.waitFor()
+                    if (raw.size > 16) {
+                        val hdr = ByteBuffer.wrap(raw, 0, 16).order(ByteOrder.LITTLE_ENDIAN)
+                        val w = hdr.int
+                        val h = hdr.int
+                        val fmt = hdr.int
+                        val expectedBytes = w.toLong() * h.toLong() * 4L
+                        if (w in 128..4096 && h in 128..4096 && fmt == 1 && raw.size - 16 >= expectedBytes) {
+                            val bmp = obtainReusableBitmap(w, h)
+                            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(raw, 16, expectedBytes.toInt()))
+                            baos.reset()
+                            bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
+                            sendJpegFrame(SystemClock.uptimeMillis() * 1000L, baos.toByteArray())
+                            continue
+                        } else {
+                            rawSupported = false
+                        }
+                    } else {
+                        Thread.sleep(100L)
+                        continue
+                    }
+                }
+
+                // PNG-Notfall-Fallback nur falls RAW-Header abweicht
                 val proc = ProcessBuilder("screencap", "-d", sfId, "-p").start()
                 val pngBytes = proc.inputStream.readBytes()
                 proc.waitFor()
                 if (pngBytes.size > 128) {
                     val bmp = BitmapFactory.decodeByteArray(pngBytes, 0, pngBytes.size)
                     if (bmp != null) {
-                        val targetW = bmp.width.coerceAtMost(1280)
-                        val targetH = ((bmp.height.toLong() * targetW) / bmp.width).toInt().coerceAtLeast(1)
-                        val scaled = if (targetW != bmp.width) {
-                            Bitmap.createScaledBitmap(bmp, targetW, targetH, false)
-                        } else {
-                            bmp
-                        }
                         baos.reset()
-                        scaled.compress(Bitmap.CompressFormat.JPEG, 74, baos)
+                        bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, baos)
                         sendJpegFrame(SystemClock.uptimeMillis() * 1000L, baos.toByteArray())
-                        if (scaled !== bmp) scaled.recycle()
                         bmp.recycle()
                     }
                 } else {
-                    Thread.sleep(200L)
+                    Thread.sleep(150L)
                 }
             } catch (_: Throwable) {
-                Thread.sleep(250L)
+                Thread.sleep(150L)
             }
         }
     }
@@ -1077,16 +1233,36 @@ object ShellDesktopDaemon {
                         val vd = mirrorVirtualDisplay
                         if (vd != null) {
                             jpgHandler.post {
-                                try {
-                                    // Surface kurz lösen & neu binden, damit SurfaceFlinger sofort ein frisches Frame pusht
-                                    vd.surface = null
-                                    if (enabled) {
-                                        vd.surface = ensureImageReader(jpgHandler).surface
-                                    } else {
-                                        encoderSurface?.let { vd.surface = it }
+                                synchronized(captureLock) {
+                                    try {
+                                        val targetSurface: Surface? = if (enabled) {
+                                            ensureImageReader(sharedJpegHandler ?: jpgHandler).surface
+                                        } else {
+                                            encoderSurface ?: run {
+                                                val encH = sharedEncoderHandler ?: jpgHandler
+                                                val mc = createEncoder(encH)
+                                                codec = mc
+                                                mc.createInputSurface().also { encoderSurface = it }
+                                            }
+                                        }
+                                        if (targetSurface != null) {
+                                            vd.surface = null
+                                            vd.surface = targetSurface
+                                            if (!enabled) {
+                                                val params = Bundle().apply {
+                                                    putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+                                                }
+                                                codec?.setParameters(params)
+                                            }
+                                        }
+                                    } catch (_: Throwable) {
+                                        // Falls H.264-Switch fehlschlägt, nahtlos im JPEG-Modus bleiben
+                                        jpegMode.set(true)
+                                        try {
+                                            vd.surface = ensureImageReader(sharedJpegHandler ?: jpgHandler).surface
+                                        } catch (_: Throwable) {
+                                        }
                                     }
-                                    vd.resize(capWidth, capHeight, capDpi)
-                                } catch (_: Throwable) {
                                 }
                             }
                         }
@@ -1099,6 +1275,15 @@ object ShellDesktopDaemon {
                             codec?.setParameters(params)
                         } catch (_: Throwable) {
                         }
+                    }
+                    CMD_RECONFIG -> {
+                        val rw = inStream.readInt()
+                        val rh = inStream.readInt()
+                        val rdpi = inStream.readInt()
+                        val rfps = inStream.readInt()
+                        val rq = inStream.readInt()
+                        val rbr = inStream.readInt()
+                        handleReconfig(rw, rh, rdpi, rfps, rq, rbr)
                     }
                     CMD_SHUTDOWN -> {
                         running.set(false)
@@ -1235,6 +1420,17 @@ object ShellDesktopDaemon {
         return -1
     }
 
+    private fun waitForSecondaryDisplayAfter(oldDisplayId: Int, timeoutMs: Long): Int {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (SystemClock.uptimeMillis() < deadline) {
+            val ids = getDisplayIds().filter { it != Display.DEFAULT_DISPLAY && it != oldDisplayId }
+            if (ids.isNotEmpty()) return ids.last()
+            Thread.sleep(120L)
+        }
+        val fallback = getDisplayIds().filter { it != Display.DEFAULT_DISPLAY }
+        return fallback.lastOrNull() ?: oldDisplayId
+    }
+
     private fun execCmd(cmd: String) {
         try {
             val p = ProcessBuilder("sh", "-c", cmd).start()
@@ -1286,12 +1482,11 @@ object ShellDesktopDaemon {
 
     private fun cleanup() {
         running.set(false)
+        captureGen.incrementAndGet()
+        releaseCaptureResources()
         try {
-            mirrorVirtualDisplay?.release()
-            imageReader?.close()
-            codec?.stop()
-            codec?.release()
-            encoderSurface?.release()
+            reusableBitmap?.recycle()
+            reusableBitmap = null
         } catch (_: Throwable) {
         }
         if (createdOverlayDisplay) {

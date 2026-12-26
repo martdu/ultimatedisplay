@@ -5,7 +5,9 @@ use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{
+    decode_display_config_payload, decode_touch_payload, FrameHeader, PacketType, HEADER_LEN,
+};
 
 const EMBEDDED_WEB_CLIENT: &str = include_str!("../../../web-client/index.html");
 
@@ -60,6 +62,8 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
     let input_tx = hub.input_tx.clone();
     let initial_csd = hub.get_framed_csd();
     let initial_kf = hub.get_last_keyframe();
+    let initial_jpeg = hub.get_last_jpeg();
+    let input_tx_loop = input_tx.clone();
     let _ = input_tx.send(InputCommand::SetJpegMode(false));
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
@@ -73,9 +77,26 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
             if writer.write_all(&kf).await.is_err() {
                 return;
             }
+        } else if let Some(jpg) = initial_jpeg {
+            if writer.write_all(&jpg).await.is_err() {
+                return;
+            }
         }
-        while let Ok(frame) = video_rx.recv().await {
-            if writer.write_all(&frame).await.is_err() {
+        loop {
+            let mut latest = match video_rx.recv().await {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = input_tx_loop.send(InputCommand::RequestKeyframe);
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if latest.len() > 3 && latest[3] == PacketType::JpegFrame as u8 {
+                while let Ok(newer) = video_rx.try_recv() {
+                    latest = newer;
+                }
+            }
+            if writer.write_all(&latest).await.is_err() {
                 break;
             }
         }
@@ -154,14 +175,19 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
             }
         }
         loop {
-            match video_rx.recv().await {
-                Ok(frame) => {
-                    if ws_tx.send(Message::Binary(frame)).await.is_err() {
-                        break;
-                    }
-                }
+            let mut latest = match video_rx.recv().await {
+                Ok(frame) => frame,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            // Bei gestauten JPEG-Frames (0x12) immer direkt zum allerneuesten Frame springen -> minimale Latenz!
+            if latest.len() > 3 && latest[3] == PacketType::JpegFrame as u8 {
+                while let Ok(newer) = video_rx.try_recv() {
+                    latest = newer;
+                }
+            }
+            if ws_tx.send(Message::Binary(latest)).await.is_err() {
+                break;
             }
         }
     });
@@ -201,6 +227,11 @@ fn dispatch_input_packet(
                 let _ = tx.send(InputCommand::SetJpegMode(false));
             }
             let _ = tx.send(InputCommand::RequestKeyframe);
+        }
+        PacketType::DisplayConfig => {
+            if let Ok(req) = decode_display_config_payload(payload) {
+                let _ = tx.send(InputCommand::SetDisplayConfig(req));
+            }
         }
         _ => {}
     }

@@ -74,6 +74,9 @@ class MainActivity : ComponentActivity() {
             var jpegFrames by remember { mutableStateOf(0L) }
             var wantsJpeg by remember { mutableStateOf(false) }
             var statusText by remember { mutableStateOf(HostStreamService.desktopStatus) }
+            var activeResText by remember {
+                mutableStateOf("${HostStreamService.activeWidth}×${HostStreamService.activeHeight} (${HostStreamService.activeDpi} DPI)")
+            }
             var pairingStatus by remember {
                 mutableStateOf(
                     if (LocalAdbManager.hasPairedBefore(applicationContext))
@@ -97,6 +100,7 @@ class MainActivity : ComponentActivity() {
                     jpegFrames = HostStreamService.jpegFrames.get()
                     wantsJpeg = HostStreamService.wantsJpegMode
                     statusText = HostStreamService.desktopStatus
+                    activeResText = "${HostStreamService.activeWidth}×${HostStreamService.activeHeight} (${HostStreamService.activeDpi} DPI)"
 
                     val latestPair = PairingNotificationHelper.lastPairingStatus
                     if (latestPair.isNotBlank()) {
@@ -165,6 +169,11 @@ class MainActivity : ComponentActivity() {
                                         if (usbAttached) "Verbunden" else "Bereit",
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                                Text(
+                                    text = "Aktive Auflösung: $activeResText (auch direkt am Client änderbar)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 Text(
                                     text = "Status: $statusText",
@@ -177,11 +186,38 @@ class MainActivity : ComponentActivity() {
                                 if (running) {
                                     Text(
                                         text = "$sentFrames Frames gesendet ($jpegFrames JPEG) · Modus: " +
-                                            if (wantsJpeg) "HTTP-Browser (JPEG)" else "Hardware H264 (USB-C / Tablet)",
+                                            if (wantsJpeg) "HTTP-Browser (Full-Res JPEG)" else "Hardware H264 (USB-C / Tablet)",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
                             }
+                        }
+
+                        // Schnellwahl Auflösung direkt am Host (Client kann jederzeit live überschreiben)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(1920, 1200, 210) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("FHD+") }
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(2560, 1600, 280) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("QHD+") }
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(3392, 2400, 360) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("3.4K") }
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(3840, 2160, 420) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("4K") }
                         }
 
                         // Hauptschalter: Echter Android-Desktop-Modus

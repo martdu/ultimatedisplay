@@ -5,7 +5,7 @@ pub mod usb_aoa;
 use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
-use ultimatedisplay_protocol::TouchPacket;
+use ultimatedisplay_protocol::{ClientDisplayRequest, TouchPacket};
 
 #[derive(Clone)]
 pub struct StreamHub {
@@ -24,11 +24,12 @@ pub enum InputCommand {
     Nav(u8),
     RequestKeyframe,
     SetJpegMode(bool),
+    SetDisplayConfig(ClientDisplayRequest),
 }
 
 impl StreamHub {
     pub fn new() -> (Self, mpsc::UnboundedReceiver<InputCommand>) {
-        let (video_tx, _) = broadcast::channel(8);
+        let (video_tx, _) = broadcast::channel(4);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         (
             Self {

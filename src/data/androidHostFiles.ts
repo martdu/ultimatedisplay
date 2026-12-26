@@ -62,6 +62,11 @@ android.nonTransitiveRClass=true
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.0"
 }
 
+val udKeystorePath = System.getenv("UD_KEYSTORE_PATH")
+    ?: "\${System.getProperty("user.home")}/.android/ultimatedisplay.jks"
+val udKeystoreFile = file(udKeystorePath)
+val udVersionCodeProp = (findProperty("udVersionCode") as? String)?.toIntOrNull()
+
 android {
     namespace = "${pkg}"
     compileSdk = 35
@@ -70,11 +75,38 @@ android {
         applicationId = "${pkg}"
         minSdk = 31
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.0.2"
+        versionCode = udVersionCodeProp ?: 9
+        versionName = "2.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    if (udKeystoreFile.exists()) {
+        signingConfigs {
+            create("stable") {
+                storeFile = udKeystoreFile
+                storePassword = System.getenv("UD_KEYSTORE_PASS") ?: "ultimatedisplay-update-key"
+                keyAlias = System.getenv("UD_KEY_ALIAS") ?: "ultimatedisplay"
+                keyPassword = System.getenv("UD_KEY_PASS")
+                    ?: System.getenv("UD_KEYSTORE_PASS")
+                    ?: "ultimatedisplay-update-key"
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (udKeystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            if (udKeystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
         }
     }
 
@@ -247,6 +279,14 @@ interface RemoteInputCallback {
     fun onRemoteNav(navCommand: Int)
     fun onRequestKeyframe()
     fun onSetJpegMode(enabled: Boolean)
+    fun onDisplayConfig(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        quality: Int,
+        bitrateMbps: Int
+    )
 }
 
 object NativeBridge {
@@ -1084,14 +1124,21 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val manualPort = intent?.getIntExtra("manual_connect_port", -1)?.takeIf { it > 0 }
+        val startW = intent?.getIntExtra("width", activeWidth)?.takeIf { it >= 800 } ?: activeWidth
+        val startH = intent?.getIntExtra("height", activeHeight)?.takeIf { it >= 600 } ?: activeHeight
+        val startDpi = intent?.getIntExtra("dpi", activeDpi)?.takeIf { it >= 120 } ?: activeDpi
+        activeWidth = startW
+        activeHeight = startH
+        activeDpi = startDpi
+
         Thread({
             try {
                 val adb = LocalAdbManager.getInstance(applicationContext)
                 val res = adb.launchShellDesktopDaemon(
                     context = applicationContext,
-                    width = ${cfg.width},
-                    height = ${cfg.height},
-                    dpi = ${cfg.dpi},
+                    width = startW,
+                    height = startH,
+                    dpi = startDpi,
                     ipcPort = IPC_PORT,
                     manualConnectPort = manualPort
                 ) { line ->
@@ -1115,6 +1162,10 @@ class HostStreamService : Service(), RemoteInputCallback {
                 while (serviceRunning.get()) {
                     val client = ss.accept()
                     client.tcpNoDelay = true
+                    try {
+                        client.receiveBufferSize = 512 * 1024
+                    } catch (_: Throwable) {
+                    }
                     handleDaemonConnection(client)
                 }
             } catch (_: Throwable) {
@@ -1130,14 +1181,19 @@ class HostStreamService : Service(), RemoteInputCallback {
         daemonSocket = socket
         daemonCmdOut = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 8192))
         daemonConnected = true
+        activeInstance = this
 
-        // Falls Browser bereits verbunden ist, sofort JPEG-Modus an den Daemon durchreichen
+        // Falls Browser/Client bereits Modus oder Auflösung angefordert hat, sofort an den Daemon senden
         if (wantsJpegMode) {
             sendDaemonSetJpeg(true)
         }
+        if (hasPendingReconfig) {
+            hasPendingReconfig = false
+            sendDaemonReconfig(activeWidth, activeHeight, activeDpi, activeFps, activeQuality, activeBitrateMbps)
+        }
 
-        val inStream = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
-        var directBuf = ByteBuffer.allocateDirect(512 * 1024)
+        val inStream = DataInputStream(BufferedInputStream(socket.getInputStream(), 512 * 1024))
+        var directBuf = ByteBuffer.allocateDirect(1024 * 1024)
 
         try {
             while (serviceRunning.get()) {
@@ -1274,6 +1330,35 @@ class HostStreamService : Service(), RemoteInputCallback {
         sendDaemonSetJpeg(enabled)
     }
 
+    override fun onDisplayConfig(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        quality: Int,
+        bitrateMbps: Int
+    ) {
+        val cleanW = (((width.coerceIn(800, 3840) + 4) / 8) * 8)
+        val cleanH = (((height.coerceIn(600, 2400) + 4) / 8) * 8)
+        val cleanDpi = if (dpi in 120..480) dpi else ((cleanW / 1920f) * 210f).toInt().coerceIn(160, 420)
+        val cleanFps = fps.coerceIn(30, 120)
+        val cleanQ = if (quality in 40..95) quality else activeQuality
+        val cleanBr = if (bitrateMbps in 4..50) bitrateMbps else activeBitrateMbps
+
+        activeWidth = cleanW
+        activeHeight = cleanH
+        activeDpi = cleanDpi
+        activeFps = cleanFps
+        activeQuality = cleanQ
+        activeBitrateMbps = cleanBr
+
+        if (daemonConnected) {
+            sendDaemonReconfig(cleanW, cleanH, cleanDpi, cleanFps, cleanQ, cleanBr)
+        } else {
+            hasPendingReconfig = true
+        }
+    }
+
     private fun sendDaemonSetJpeg(enabled: Boolean) {
         synchronized(daemonWriteLock) {
             val out = daemonCmdOut ?: return
@@ -1286,7 +1371,32 @@ class HostStreamService : Service(), RemoteInputCallback {
         }
     }
 
+    private fun sendDaemonReconfig(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        quality: Int,
+        bitrateMbps: Int
+    ) {
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_RECONFIG)
+                out.writeInt(width)
+                out.writeInt(height)
+                out.writeInt(dpi)
+                out.writeInt(fps)
+                out.writeInt(quality)
+                out.writeInt(bitrateMbps)
+                out.flush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     override fun onDestroy() {
+        activeInstance = null
         serviceRunning.set(false)
         isRunning = false
         daemonConnected = false
@@ -1360,6 +1470,37 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var desktopStatus: String = "Bereit"
+
+        @Volatile
+        var activeWidth: Int = ${cfg.width}
+
+        @Volatile
+        var activeHeight: Int = ${cfg.height}
+
+        @Volatile
+        var activeDpi: Int = ${cfg.dpi}
+
+        @Volatile
+        var activeFps: Int = ${cfg.fps}
+
+        @Volatile
+        var activeQuality: Int = 80
+
+        @Volatile
+        var activeBitrateMbps: Int = 24
+
+        @Volatile
+        var hasPendingReconfig: Boolean = false
+
+        @Volatile
+        var activeInstance: HostStreamService? = null
+
+        fun requestResolutionFromHost(width: Int, height: Int, dpi: Int) {
+            activeWidth = width
+            activeHeight = height
+            activeDpi = dpi
+            activeInstance?.onDisplayConfig(width, height, dpi, activeFps, activeQuality, activeBitrateMbps)
+        }
 
         val sentFrames = AtomicLong(0)
         val jpegFrames = AtomicLong(0)
@@ -1466,6 +1607,9 @@ class MainActivity : ComponentActivity() {
             var jpegFrames by remember { mutableStateOf(0L) }
             var wantsJpeg by remember { mutableStateOf(false) }
             var statusText by remember { mutableStateOf(HostStreamService.desktopStatus) }
+            var activeResText by remember {
+                mutableStateOf("\${HostStreamService.activeWidth}×\${HostStreamService.activeHeight} (\${HostStreamService.activeDpi} DPI)")
+            }
             var pairingStatus by remember {
                 mutableStateOf(
                     if (LocalAdbManager.hasPairedBefore(applicationContext))
@@ -1489,6 +1633,7 @@ class MainActivity : ComponentActivity() {
                     jpegFrames = HostStreamService.jpegFrames.get()
                     wantsJpeg = HostStreamService.wantsJpegMode
                     statusText = HostStreamService.desktopStatus
+                    activeResText = "\${HostStreamService.activeWidth}×\${HostStreamService.activeHeight} (\${HostStreamService.activeDpi} DPI)"
 
                     val latestPair = PairingNotificationHelper.lastPairingStatus
                     if (latestPair.isNotBlank()) {
@@ -1557,6 +1702,11 @@ class MainActivity : ComponentActivity() {
                                         if (usbAttached) "Verbunden" else "Bereit",
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                                Text(
+                                    text = "Aktive Auflösung: $activeResText (auch direkt am Client änderbar)",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
                                 HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 Text(
                                     text = "Status: $statusText",
@@ -1569,11 +1719,38 @@ class MainActivity : ComponentActivity() {
                                 if (running) {
                                     Text(
                                         text = "$sentFrames Frames gesendet ($jpegFrames JPEG) · Modus: " +
-                                            if (wantsJpeg) "HTTP-Browser (JPEG)" else "Hardware ${cfg.codec.toUpperCase()} (USB-C / Tablet)",
+                                            if (wantsJpeg) "HTTP-Browser (Full-Res JPEG)" else "Hardware ${cfg.codec.toUpperCase()} (USB-C / Tablet)",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
                             }
+                        }
+
+                        // Schnellwahl Auflösung direkt am Host (Client kann jederzeit live überschreiben)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(1920, 1200, 210) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("FHD+") }
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(2560, 1600, 280) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("QHD+") }
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(3392, 2400, 360) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("3.4K") }
+                            OutlinedButton(
+                                onClick = { HostStreamService.requestResolutionFromHost(3840, 2160, 420) },
+                                modifier = Modifier.weight(1f),
+                                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)
+                            ) { Text("4K") }
                         }
 
                         // Hauptschalter: Echter Android-Desktop-Modus

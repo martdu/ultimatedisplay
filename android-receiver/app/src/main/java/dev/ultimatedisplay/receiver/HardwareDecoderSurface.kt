@@ -44,9 +44,10 @@ class HardwareDecoderSurface(
                 if (inIndex >= 0) {
                     val dst = mc.getInputBuffer(inIndex) ?: return
                     dst.clear()
-                    dst.put(nalData, 0, length.coerceAtMost(dst.capacity()))
+                    val copyLen = length.coerceAtMost(dst.capacity())
+                    dst.put(nalData, 0, copyLen)
                     val flags = if (isCsd) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
-                    mc.queueInputBuffer(inIndex, 0, length, ptsUs, flags)
+                    mc.queueInputBuffer(inIndex, 0, copyLen, ptsUs, flags)
                 }
 
                 while (true) {

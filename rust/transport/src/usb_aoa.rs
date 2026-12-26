@@ -2,7 +2,9 @@ use crate::{InputCommand, StreamHub};
 use bytes::{Bytes, BytesMut};
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{
+    decode_display_config_payload, decode_touch_payload, FrameHeader, PacketType, HEADER_LEN,
+};
 
 pub struct UsbAoaLink {
     fd: RawFd,
@@ -78,6 +80,11 @@ impl UsbAoaLink {
                         }
                         PacketType::KeyframeRequest => {
                             let _ = hub.input_tx.send(InputCommand::RequestKeyframe);
+                        }
+                        PacketType::DisplayConfig => {
+                            if let Ok(req) = decode_display_config_payload(payload) {
+                                let _ = hub.input_tx.send(InputCommand::SetDisplayConfig(req));
+                            }
                         }
                         _ => {}
                     }

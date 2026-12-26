@@ -15,6 +15,14 @@ interface RemoteInputCallback {
     fun onRemoteNav(navCommand: Int)
     fun onRequestKeyframe()
     fun onSetJpegMode(enabled: Boolean)
+    fun onDisplayConfig(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        quality: Int,
+        bitrateMbps: Int
+    )
 }
 
 object NativeBridge {

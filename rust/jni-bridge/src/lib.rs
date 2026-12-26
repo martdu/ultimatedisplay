@@ -8,8 +8,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use ultimatedisplay_protocol::{
-    encode_jpeg_frame, encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix,
-    ToolType, TouchAction, TouchPacket, VideoCodec,
+    encode_display_config_packet, encode_jpeg_frame, encode_nav_packet, encode_touch_packet,
+    encode_video_frame_with_prefix, ClientDisplayRequest, ToolType, TouchAction, TouchPacket,
+    VideoCodec,
 };
 use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
 
@@ -126,6 +127,21 @@ pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_startHostEngin
                             "onSetJpegMode",
                             "(Z)V",
                             &[JValue::Bool(if enabled { 1 } else { 0 })],
+                        );
+                    }
+                    InputCommand::SetDisplayConfig(req) => {
+                        let _ = thread_env.call_method(
+                            cb_ref.as_obj(),
+                            "onDisplayConfig",
+                            "(IIIIII)V",
+                            &[
+                                JValue::Int(req.width as jint),
+                                JValue::Int(req.height as jint),
+                                JValue::Int(req.dpi as jint),
+                                JValue::Int(req.fps as jint),
+                                JValue::Int(req.quality as jint),
+                                JValue::Int(req.bitrate_mbps as jint),
+                            ],
                         );
                     }
                     InputCommand::Key { .. } => {}
@@ -262,26 +278,49 @@ pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_st
 
     let handle = runtime().spawn(async move {
         let vm_cb = Arc::clone(&vm);
+        let vm_jpg = Arc::clone(&vm);
         let cb_frame = cb_ref.clone();
-        let res = lan_client::connect_and_stream(&addr, touch_rx, move |pts_us, is_key, is_csd, nal| {
-            if let Ok(mut thread_env) = vm_cb.attach_current_thread() {
-                if let Ok(jarr) = thread_env.byte_array_from_slice(nal) {
-                    let obj: JObject = jarr.into();
-                    let _ = thread_env.call_method(
-                        cb_frame.as_obj(),
-                        "onVideoFrame",
-                        "([BIJZZ)V",
-                        &[
-                            JValue::Object(&obj),
-                            JValue::Int(nal.len() as jint),
-                            JValue::Long(pts_us as jlong),
-                            JValue::Bool(if is_key { 1 } else { 0 }),
-                            JValue::Bool(if is_csd { 1 } else { 0 }),
-                        ],
-                    );
+        let cb_jpg = cb_ref.clone();
+        let res = lan_client::connect_and_stream(
+            &addr,
+            touch_rx,
+            move |pts_us, is_key, is_csd, nal| {
+                if let Ok(mut thread_env) = vm_cb.attach_current_thread() {
+                    if let Ok(jarr) = thread_env.byte_array_from_slice(nal) {
+                        let obj: JObject = jarr.into();
+                        let _ = thread_env.call_method(
+                            cb_frame.as_obj(),
+                            "onVideoFrame",
+                            "([BIJZZ)V",
+                            &[
+                                JValue::Object(&obj),
+                                JValue::Int(nal.len() as jint),
+                                JValue::Long(pts_us as jlong),
+                                JValue::Bool(if is_key { 1 } else { 0 }),
+                                JValue::Bool(if is_csd { 1 } else { 0 }),
+                            ],
+                        );
+                    }
                 }
-            }
-        })
+            },
+            move |pts_us, jpg| {
+                if let Ok(mut thread_env) = vm_jpg.attach_current_thread() {
+                    if let Ok(jarr) = thread_env.byte_array_from_slice(jpg) {
+                        let obj: JObject = jarr.into();
+                        let _ = thread_env.call_method(
+                            cb_jpg.as_obj(),
+                            "onJpegFrame",
+                            "([BIJ)V",
+                            &[
+                                JValue::Object(&obj),
+                                JValue::Int(jpg.len() as jint),
+                                JValue::Long(pts_us as jlong),
+                            ],
+                        );
+                    }
+                }
+            },
+        )
         .await;
 
         if let Ok(mut thread_env) = vm.attach_current_thread() {
@@ -375,4 +414,33 @@ pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_se
     let Some(tx) = tx_opt else { return };
     let seq = TOUCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let _ = tx.send(encode_nav_packet(seq, 0, (nav_cmd & 0xFF) as u8));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_sendDisplayConfig<'local>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    width: jint,
+    height: jint,
+    dpi: jint,
+    fps: jint,
+    quality: jint,
+    bitrate_mbps: jint,
+) {
+    let tx_opt = receiver_tx_slot().lock().ok().and_then(|g| g.clone());
+    let Some(tx) = tx_opt else { return };
+    let seq = TOUCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pkt = encode_display_config_packet(
+        seq,
+        0,
+        ClientDisplayRequest {
+            width: width.clamp(800, 3840) as u16,
+            height: height.clamp(600, 2400) as u16,
+            dpi: dpi.clamp(120, 480) as u16,
+            fps: fps.clamp(30, 120) as u16,
+            quality: quality.clamp(40, 95) as u8,
+            bitrate_mbps: bitrate_mbps.clamp(4, 50) as u8,
+        },
+    );
+    let _ = tx.send(pkt);
 }

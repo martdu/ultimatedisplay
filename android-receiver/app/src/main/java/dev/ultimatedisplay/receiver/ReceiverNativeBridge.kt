@@ -9,6 +9,12 @@ interface ReceiverStreamCallback {
         isCsd: Boolean
     )
 
+    fun onJpegFrame(
+        data: ByteArray,
+        length: Int,
+        ptsUs: Long
+    )
+
     fun onDisconnected(reason: String)
 }
 
@@ -35,4 +41,13 @@ object ReceiverNativeBridge {
     )
 
     external fun sendNav(navCmd: Int)
+
+    external fun sendDisplayConfig(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        quality: Int,
+        bitrateMbps: Int
+    )
 }

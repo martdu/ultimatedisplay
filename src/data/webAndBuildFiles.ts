@@ -24,49 +24,90 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #090d14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; flex-wrap: wrap; }
-    .meta { display: flex; align-items: center; gap: 10px; min-width: 0; }
-    .controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
-    button { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 12px; flex-wrap: wrap; }
+    .meta { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+    .controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    button, select, input { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 5px 9px; border-radius: 6px; font-size: 12px; }
+    button { cursor: pointer; }
     button:hover { background: #2563eb; border-color: #2563eb; }
-    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; background: #05080f; overflow: hidden; }
-    canvas { max-width: 100%; max-height: 100%; background: #000; touch-action: none; cursor: crosshair; }
+    button.accent { background: #1d4ed8; border-color: #2563eb; }
+    button.accent:hover { background: #2563eb; }
+    select { cursor: pointer; max-width: 210px; }
+    input[type="number"] { width: 68px; }
+    #customBox { display: none; gap: 4px; align-items: center; }
+    #customBox.show { display: inline-flex; }
+    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; background: #05080f; overflow: hidden; width: 100%; height: 100%; }
+    canvas { width: 100%; height: 100%; object-fit: contain; background: #000; touch-action: none; cursor: default; }
     #waiting { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; padding: 24px; text-align: center; pointer-events: none; color: #cbd5e1; background: rgba(5, 8, 15, 0.78); }
-    #waiting small { color: #94a3b8; max-width: 460px; line-height: 1.5; }
+    #waiting small { color: #94a3b8; max-width: 480px; line-height: 1.5; }
   </style>
 </head>
 <body>
   <header>
     <div class="meta">
-      <strong>UltimateDisplay v2.0.2</strong>
+      <strong>UltimateDisplay v2.1.0</strong>
       <span id="status">Verbinde…</span>
+      <span id="resBadge" style="color:#38bdf8;font-family:monospace;">—</span>
       <span id="mode" style="color:#60a5fa;font-family:monospace;"></span>
       <span id="fps" style="color:#94a3b8;font-family:monospace;">0 FPS</span>
     </div>
     <div class="controls">
-      <button onclick="requestMode(2)">HTTP-Stream</button>
+      <select id="resPreset" title="Auflösung wählen">
+        <option value="fit-screen">Exakt: Bildschirm</option>
+        <option value="fit-window">Exakt: Fenster</option>
+        <option value="1920x1080">1920×1080 (Full HD)</option>
+        <option value="1920x1200">1920×1200 (FHD+ 16:10)</option>
+        <option value="2560x1440">2560×1440 (QHD 2K)</option>
+        <option value="2560x1600">2560×1600 (QHD+ 16:10)</option>
+        <option value="2880x1800">2880×1800 (2.8K)</option>
+        <option value="3000x2000">3000×2000 (3K 3:2)</option>
+        <option value="3392x2400">3392×2400 (Pad 3 Nativ)</option>
+        <option value="3840x2160">3840×2160 (4K UHD)</option>
+        <option value="custom">Benutzerdefiniert…</option>
+      </select>
+      <span id="customBox">
+        <input id="customW" type="number" min="800" max="3840" step="8" value="2560" title="Breite (px)" />
+        <span>×</span>
+        <input id="customH" type="number" min="600" max="2400" step="8" value="1440" title="Höhe (px)" />
+        <input id="customDpi" type="number" min="120" max="480" step="10" value="280" title="DPI" />
+        <button class="accent" onclick="applyCustomRes()">OK</button>
+      </span>
+      <button class="accent" onclick="applyExactFitNow()" title="Exakt an dieses Gerät/Fenster anpassen">Passend</button>
+      <select id="perfPreset" title="Geschwindigkeit / Qualität">
+        <option value="turbo">Turbo (schnell)</option>
+        <option value="balanced" selected>Ausgewogen</option>
+        <option value="crisp">Scharf (HQ)</option>
+      </select>
       <button onclick="sendNav(1)">Zurück</button>
       <button onclick="sendNav(2)">Home</button>
       <button onclick="sendNav(3)">Übersicht</button>
-      <button onclick="document.documentElement.requestFullscreen()">Vollbild</button>
+      <button onclick="toggleFullscreen()">Vollbild</button>
     </div>
   </header>
-  <main>
+  <main id="stage">
     <canvas id="screen" width="${cfg.width}" height="${cfg.height}"></canvas>
     <div id="waiting">
       <div id="waitTitle" style="font-size:16px;font-weight:600;">Warte auf Android-Desktop vom Smartphone…</div>
-      <small id="waitHint">Öffne UltimateDisplay Host (v2.0.2) auf dem Smartphone, kopple einmalig WLAN-Debugging und tippe auf „Echten Android-Desktop starten“.</small>
+      <small id="waitHint">Öffne UltimateDisplay Host (v2.1.0) auf dem Smartphone, tippe auf „Echten Android-Desktop starten“ und wähle oben bei Bedarf deine Wunsch-Auflösung.</small>
     </div>
   </main>
 
   <script>
+    const stageEl = document.getElementById('stage');
     const canvas = document.getElementById('screen');
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
     const statusEl = document.getElementById('status');
+    const resBadgeEl = document.getElementById('resBadge');
     const modeEl = document.getElementById('mode');
     const fpsEl = document.getElementById('fps');
     const waitingEl = document.getElementById('waiting');
     const waitTitleEl = document.getElementById('waitTitle');
+    const resPresetEl = document.getElementById('resPreset');
+    const perfPresetEl = document.getElementById('perfPreset');
+    const customBoxEl = document.getElementById('customBox');
+    const customWEl = document.getElementById('customW');
+    const customHEl = document.getElementById('customH');
+    const customDpiEl = document.getElementById('customDpi');
     const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/stream';
 
     let ws;
@@ -78,10 +119,148 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
     let rxPackets = 0;
     let useJpegFallback = !('VideoDecoder' in window);
     let decodingJpeg = false;
+    let pendingJpeg = null;
+    let lastSentConfigKey = '';
 
-    function markFrameRendered() {
+    // Gespeicherte Client-Einstellungen laden
+    try {
+      const savedRes = localStorage.getItem('ud_res_preset');
+      if (savedRes && resPresetEl.querySelector('option[value="' + savedRes + '"]')) {
+        resPresetEl.value = savedRes;
+      }
+      const savedPerf = localStorage.getItem('ud_perf_preset');
+      if (savedPerf && perfPresetEl.querySelector('option[value="' + savedPerf + '"]')) {
+        perfPresetEl.value = savedPerf;
+      }
+      const sw = localStorage.getItem('ud_custom_w');
+      const sh = localStorage.getItem('ud_custom_h');
+      const sd = localStorage.getItem('ud_custom_dpi');
+      if (sw) customWEl.value = sw;
+      if (sh) customHEl.value = sh;
+      if (sd) customDpiEl.value = sd;
+    } catch (_) {}
+
+    function round8(val, minV, maxV) {
+      const clamped = Math.max(minV, Math.min(maxV, Math.round(val)));
+      return Math.round(clamped / 8) * 8;
+    }
+
+    function computeAutoDpi(width) {
+      return Math.max(160, Math.min(420, Math.round((width / 1920) * 210)));
+    }
+
+    function getPerfParams() {
+      const mode = perfPresetEl.value;
+      if (mode === 'turbo') return { quality: 68, bitrate: 18, fps: 60 };
+      if (mode === 'crisp') return { quality: 90, bitrate: 36, fps: 60 };
+      return { quality: 80, bitrate: 26, fps: 60 };
+    }
+
+    function computeSelectedResolution() {
+      const preset = resPresetEl.value;
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      if (preset === 'fit-screen') {
+        const rawW = Math.max(window.screen.width, window.screen.height) * dpr;
+        const rawH = Math.min(window.screen.width, window.screen.height) * dpr;
+        const w = round8(rawW, 1280, 3840);
+        const h = round8(rawH, 720, 2400);
+        return { width: w, height: h, dpi: computeAutoDpi(w) };
+      }
+      if (preset === 'fit-window') {
+        const rect = stageEl.getBoundingClientRect();
+        const w = round8(rect.width * dpr, 960, 3840);
+        const h = round8(rect.height * dpr, 600, 2400);
+        return { width: w, height: h, dpi: computeAutoDpi(w) };
+      }
+      if (preset === 'custom') {
+        const w = round8(parseInt(customWEl.value, 10) || 2560, 800, 3840);
+        const h = round8(parseInt(customHEl.value, 10) || 1440, 600, 2400);
+        const dpi = Math.max(120, Math.min(480, parseInt(customDpiEl.value, 10) || computeAutoDpi(w)));
+        return { width: w, height: h, dpi };
+      }
+      const parts = preset.split('x');
+      const w = round8(parseInt(parts[0], 10) || 1920, 800, 3840);
+      const h = round8(parseInt(parts[1], 10) || 1200, 600, 2400);
+      return { width: w, height: h, dpi: computeAutoDpi(w) };
+    }
+
+    function sendDisplayConfig(width, height, dpi, fps, quality, bitrateMbps) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const key = width + 'x' + height + '@' + dpi + ':' + fps + ':' + quality + ':' + bitrateMbps;
+      if (key === lastSentConfigKey) return;
+      lastSentConfigKey = key;
+
+      const buf = new ArrayBuffer(28);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x44); v.setUint8(1, 0x42); v.setUint8(2, 0x01); v.setUint8(3, 0x02);
+      v.setUint32(4, seq++, false);
+      v.setUint32(8, 0, false);
+      v.setUint32(12, 12, false);
+      v.setUint16(16, width, false);
+      v.setUint16(18, height, false);
+      v.setUint16(20, dpi, false);
+      v.setUint16(22, fps, false);
+      v.setUint8(24, quality);
+      v.setUint8(25, bitrateMbps);
+      v.setUint16(26, 0, false);
+      ws.send(buf);
+      resBadgeEl.textContent = width + '×' + height;
+    }
+
+    function applyCurrentSelection(forceSend) {
+      customBoxEl.classList.toggle('show', resPresetEl.value === 'custom');
+      if (forceSend) lastSentConfigKey = '';
+      const res = computeSelectedResolution();
+      const perf = getPerfParams();
+      try {
+        localStorage.setItem('ud_res_preset', resPresetEl.value);
+        localStorage.setItem('ud_perf_preset', perfPresetEl.value);
+      } catch (_) {}
+      sendDisplayConfig(res.width, res.height, res.dpi, perf.fps, perf.quality, perf.bitrate);
+    }
+
+    function applyCustomRes() {
+      try {
+        localStorage.setItem('ud_custom_w', customWEl.value);
+        localStorage.setItem('ud_custom_h', customHEl.value);
+        localStorage.setItem('ud_custom_dpi', customDpiEl.value);
+      } catch (_) {}
+      applyCurrentSelection(true);
+    }
+
+    function applyExactFitNow() {
+      resPresetEl.value = document.fullscreenElement ? 'fit-screen' : 'fit-window';
+      applyCurrentSelection(true);
+    }
+
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      } else {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+
+    resPresetEl.addEventListener('change', () => {
+      if (resPresetEl.value === 'custom') {
+        customBoxEl.classList.add('show');
+      } else {
+        applyCurrentSelection(true);
+      }
+    });
+
+    perfPresetEl.addEventListener('change', () => applyCurrentSelection(true));
+
+    document.addEventListener('fullscreenchange', () => {
+      if (resPresetEl.value === 'fit-window' || resPresetEl.value === 'fit-screen') {
+        setTimeout(() => applyCurrentSelection(true), 250);
+      }
+    });
+
+    function markFrameRendered(w, h) {
       frameCount++;
       totalRendered++;
+      if (w && h) resBadgeEl.textContent = w + '×' + h;
       if (waitingEl && waitingEl.style.display !== 'none') {
         waitingEl.style.display = 'none';
       }
@@ -128,8 +307,10 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
             canvas.height = frame.displayHeight;
           }
           ctx.drawImage(frame, 0, 0);
+          const w = frame.displayWidth;
+          const h = frame.displayHeight;
           frame.close();
-          markFrameRendered();
+          markFrameRendered(w, h);
         },
         error: () => {
           useJpegFallback = true;
@@ -145,7 +326,6 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
       });
     }
 
-    // modeCode: 1 = Hardware H.264/HEVC (WebCodecs), 2 = Universeller HTTP-JPEG-Stream
     function requestMode(modeCode) {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
       if (modeCode === 2) {
@@ -162,10 +342,28 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
       ws.send(buf);
     }
 
-    function renderJpegBytes(jpegBytes) {
-      if (decodingJpeg) return;
+    // 1-Slot Pending-Queue: dekodiert immer sofort das allerneueste Frame ohne Latenz-Stau
+    function enqueueJpegBytes(jpegBytes) {
+      if (decodingJpeg) {
+        pendingJpeg = jpegBytes;
+        return;
+      }
+      decodeNextJpeg(jpegBytes);
+    }
+
+    function decodeNextJpeg(jpegBytes) {
       decodingJpeg = true;
       const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+      const onDone = () => {
+        if (pendingJpeg) {
+          const next = pendingJpeg;
+          pendingJpeg = null;
+          decodeNextJpeg(next);
+        } else {
+          decodingJpeg = false;
+        }
+      };
+
       if ('createImageBitmap' in window) {
         createImageBitmap(blob).then((bmp) => {
           if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
@@ -173,10 +371,12 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
             canvas.height = bmp.height;
           }
           ctx.drawImage(bmp, 0, 0);
+          const w = bmp.width;
+          const h = bmp.height;
           bmp.close();
-          markFrameRendered();
-          decodingJpeg = false;
-        }).catch(() => { decodingJpeg = false; });
+          markFrameRendered(w, h);
+          onDone();
+        }).catch(onDone);
       } else {
         const url = URL.createObjectURL(blob);
         const img = new Image();
@@ -186,32 +386,36 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
             canvas.height = img.naturalHeight;
           }
           ctx.drawImage(img, 0, 0);
+          const w = img.naturalWidth;
+          const h = img.naturalHeight;
           URL.revokeObjectURL(url);
-          markFrameRendered();
-          decodingJpeg = false;
+          markFrameRendered(w, h);
+          onDone();
         };
-        img.onerror = () => { URL.revokeObjectURL(url); decodingJpeg = false; };
+        img.onerror = () => { URL.revokeObjectURL(url); onDone(); };
         img.src = url;
       }
     }
 
     function connect() {
       waitingForKey = true;
+      lastSentConfigKey = '';
       ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
         statusEl.textContent = 'Verbunden (' + location.host + ')';
         requestMode(useJpegFallback ? 2 : 1);
-        // Falls WebCodecs nach 2 Sekunden noch kein Frame gerendert hat -> automatisch auf HTTP-JPEG umschalten
+        // Gespeicherte / exakt passende Client-Auflösung automatisch an den Host senden
+        setTimeout(() => applyCurrentSelection(false), 180);
         setTimeout(() => {
           if (totalRendered === 0 && !useJpegFallback) {
             requestMode(2);
           }
-        }, 2000);
+        }, 1800);
       };
       ws.onclose = () => {
         statusEl.textContent = 'Getrennt — verbinde neu…';
-        setTimeout(connect, 1500);
+        setTimeout(connect, 1200);
       };
       ws.onmessage = (ev) => {
         const view = new DataView(ev.data);
@@ -220,17 +424,15 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
         const payloadLen = view.getUint32(12, false);
         rxPackets++;
         if (totalRendered === 0 && waitTitleEl) {
-          waitTitleEl.textContent = 'Verbunden · ' + rxPackets + ' Pakete empfangen (Typ 0x' + type.toString(16) + ')…';
+          waitTitleEl.textContent = 'Verbunden · ' + rxPackets + ' Pakete empfangen…';
         }
 
-        // 0x12: Universeller HTTP-JPEG-Frame (funktioniert in JEDEM Browser über http://)
         if (type === 0x12 && payloadLen > 0) {
           const jpg = new Uint8Array(ev.data, 16, payloadLen);
-          renderJpegBytes(jpg);
+          enqueueJpegBytes(jpg);
           return;
         }
 
-        // 0x10: Hardware H.264/HEVC für WebCodecs
         if (type === 0x10 && !useJpegFallback && decoder && decoder.state === 'configured' && payloadLen > 4) {
           const ptsUs = view.getUint32(8, false);
           const flags = view.getUint8(16);
@@ -255,11 +457,27 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
       };
     }
 
+    // Exaktes Mapping auf das tatsächliche object-fit:contain Videobild im Canvas
+    function getVideoContentRect() {
+      const rect = canvas.getBoundingClientRect();
+      const videoRatio = (canvas.width || 16) / (canvas.height || 9);
+      const boxRatio = rect.width / Math.max(1, rect.height);
+      if (boxRatio > videoRatio) {
+        const h = rect.height;
+        const w = h * videoRatio;
+        return { left: rect.left + (rect.width - w) * 0.5, top: rect.top, width: w, height: h };
+      } else {
+        const w = rect.width;
+        const h = w / videoRatio;
+        return { left: rect.left, top: rect.top + (rect.height - h) * 0.5, width: w, height: h };
+      }
+    }
+
     function sendTouch(action, e) {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      const rect = canvas.getBoundingClientRect();
-      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const rect = getVideoContentRect();
+      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
       const buf = new ArrayBuffer(28);
       const v = new DataView(buf);
       v.setUint8(0, 0x44); v.setUint8(1, 0x42); v.setUint8(2, 0x01); v.setUint8(3, 0x20);
@@ -289,11 +507,27 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
       ws.send(buf);
     }
 
+    let pendingMoveEvent = null;
+    let moveRafScheduled = false;
     canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); sendTouch(0, e); });
-    canvas.addEventListener('pointermove', (e) => { if (e.buttons > 0 || e.pointerType === 'touch') sendTouch(1, e); });
-    canvas.addEventListener('pointerup', (e) => sendTouch(2, e));
-    canvas.addEventListener('pointercancel', (e) => sendTouch(3, e));
+    canvas.addEventListener('pointermove', (e) => {
+      if (!(e.buttons > 0 || e.pointerType === 'touch')) return;
+      pendingMoveEvent = e;
+      if (!moveRafScheduled) {
+        moveRafScheduled = true;
+        requestAnimationFrame(() => {
+          moveRafScheduled = false;
+          if (pendingMoveEvent) {
+            sendTouch(1, pendingMoveEvent);
+            pendingMoveEvent = null;
+          }
+        });
+      }
+    });
+    canvas.addEventListener('pointerup', (e) => { pendingMoveEvent = null; sendTouch(2, e); });
+    canvas.addEventListener('pointercancel', (e) => { pendingMoveEvent = null; sendTouch(3, e); });
 
+    customBoxEl.classList.toggle('show', resPresetEl.value === 'custom');
     initDecoder().then(connect);
   </script>
 </body>
@@ -336,9 +570,23 @@ on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+  schedule:
+    # Alle 5 Tage den Signatur-Keystore im Cache auffrischen, damit direkte App-Updates dauerhaft funktionieren
+    - cron: '0 4 */5 * *'
 
 jobs:
+  keep-keystore-alive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Signatur-Keystore-Cache auffrischen
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.android/ultimatedisplay.jks
+          key: ud-stable-signing-keystore-v1
+
   build-apks:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -352,6 +600,47 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Stabilen Signatur-Keystore aus Cache wiederherstellen
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/ultimatedisplay.jks
+          key: ud-stable-signing-keystore-v1
+
+      - name: Stabilen Signatur-Keystore für einfache Updates vorbereiten
+        env:
+          UD_KEYSTORE_BASE64: \${{ secrets.UD_KEYSTORE_BASE64 }}
+          UD_KEYSTORE_PASS: \${{ secrets.UD_KEYSTORE_PASS }}
+          UD_KEY_ALIAS: \${{ secrets.UD_KEY_ALIAS }}
+          UD_KEY_PASS: \${{ secrets.UD_KEY_PASS }}
+        run: |
+          mkdir -p "\$HOME/.android"
+          KEYSTORE="\$HOME/.android/ultimatedisplay.jks"
+          STORE_PASS="\${UD_KEYSTORE_PASS:-ultimatedisplay-update-key}"
+          KEY_ALIAS="\${UD_KEY_ALIAS:-ultimatedisplay}"
+          KEY_PASS="\${UD_KEY_PASS:-\$STORE_PASS}"
+
+          if [ -n "\${UD_KEYSTORE_BASE64:-}" ]; then
+            echo "\$UD_KEYSTORE_BASE64" | base64 -d > "\$KEYSTORE"
+            echo "Dauerhafter Signatur-Keystore aus GitHub Secret geladen."
+          elif [ -f "\$KEYSTORE" ]; then
+            echo "Stabiler Signatur-Keystore aus Cache wiederhergestellt — direkte Updates aktiv."
+          else
+            keytool -genkeypair -noprompt \\
+              -keystore "\$KEYSTORE" \\
+              -storepass "\$STORE_PASS" \\
+              -alias "\$KEY_ALIAS" \\
+              -keypass "\$KEY_PASS" \\
+              -keyalg RSA -keysize 2048 -validity 10000 \\
+              -dname "CN=UltimateDisplay, OU=Android, O=UltimateDisplay, L=Local, ST=Local, C=DE"
+            echo "Neuen stabilen Signatur-Keystore erzeugt (wird für alle künftigen Updates wiederverwendet)."
+          fi
+
+          echo "UD_KEYSTORE_PATH=\$KEYSTORE" >> "\$GITHUB_ENV"
+          echo "UD_KEYSTORE_PASS=\$STORE_PASS" >> "\$GITHUB_ENV"
+          echo "UD_KEY_ALIAS=\$KEY_ALIAS" >> "\$GITHUB_ENV"
+          echo "UD_KEY_PASS=\$KEY_PASS" >> "\$GITHUB_ENV"
+          keytool -list -keystore "\$KEYSTORE" -storepass "\$STORE_PASS" -alias "\$KEY_ALIAS" | grep -i "SHA-256" || true
 
       - name: Rust Toolchain & Android ARM64 Target einrichten
         uses: dtolnay/rust-toolchain@stable
@@ -382,11 +671,11 @@ jobs:
 
       - name: Host-APK (Pixel 9a) bauen
         working-directory: android-host
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug -PudVersionCode=\$((100 + \${{ github.run_number }})) --no-daemon
 
       - name: Receiver-APK (OnePlus Pad 3) bauen
         working-directory: android-receiver
-        run: gradle assembleDebug --no-daemon
+        run: gradle assembleDebug -PudVersionCode=\$((100 + \${{ github.run_number }})) --no-daemon
 
       - name: Host-APK (Pixel 9a) als Artifact bereitstellen
         uses: actions/upload-artifact@v4

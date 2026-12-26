@@ -118,6 +118,16 @@ pub struct TouchPacket {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct ClientDisplayRequest {
+    pub width: u16,
+    pub height: u16,
+    pub dpi: u16,
+    pub fps: u16,
+    pub quality: u8,
+    pub bitrate_mbps: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct FrameHeader {
     pub packet_type: PacketType,
     pub seq: u32,
@@ -301,5 +311,47 @@ pub fn decode_touch_payload(mut payload: Bytes) -> Result<TouchPacket, ProtocolE
         norm_y,
         pressure,
         tilt,
+    })
+}
+
+pub fn encode_display_config_packet(seq: u32, pts_us: u32, req: ClientDisplayRequest) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 12);
+    FrameHeader {
+        packet_type: PacketType::DisplayConfig,
+        seq,
+        pts_us,
+        payload_len: 12,
+    }
+    .encode_into(&mut out);
+    out.put_u16(req.width);
+    out.put_u16(req.height);
+    out.put_u16(req.dpi);
+    out.put_u16(req.fps);
+    out.put_u8(req.quality);
+    out.put_u8(req.bitrate_mbps);
+    out.put_u16(0);
+    out.to_vec()
+}
+
+pub fn decode_display_config_payload(mut payload: Bytes) -> Result<ClientDisplayRequest, ProtocolError> {
+    if payload.len() < 10 {
+        return Err(ProtocolError::Truncated {
+            expected: 10,
+            actual: payload.len(),
+        });
+    }
+    let width = payload.get_u16();
+    let height = payload.get_u16();
+    let dpi = payload.get_u16();
+    let fps = payload.get_u16();
+    let quality = payload.get_u8();
+    let bitrate_mbps = payload.get_u8();
+    Ok(ClientDisplayRequest {
+        width,
+        height,
+        dpi,
+        fps,
+        quality,
+        bitrate_mbps,
     })
 }

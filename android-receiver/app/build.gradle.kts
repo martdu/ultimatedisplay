@@ -4,6 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose") version "2.1.0"
 }
 
+val udKeystorePath = System.getenv("UD_KEYSTORE_PATH")
+    ?: "${System.getProperty("user.home")}/.android/ultimatedisplay.jks"
+val udKeystoreFile = file(udKeystorePath)
+val udVersionCodeProp = (findProperty("udVersionCode") as? String)?.toIntOrNull()
+
 android {
     namespace = "dev.ultimatedisplay.receiver"
     compileSdk = 35
@@ -12,11 +17,38 @@ android {
         applicationId = "dev.ultimatedisplay.receiver"
         minSdk = 31
         targetSdk = 35
-        versionCode = 7
-        versionName = "2.0.2"
+        versionCode = udVersionCodeProp ?: 9
+        versionName = "2.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    if (udKeystoreFile.exists()) {
+        signingConfigs {
+            create("stable") {
+                storeFile = udKeystoreFile
+                storePassword = System.getenv("UD_KEYSTORE_PASS") ?: "ultimatedisplay-update-key"
+                keyAlias = System.getenv("UD_KEY_ALIAS") ?: "ultimatedisplay"
+                keyPassword = System.getenv("UD_KEY_PASS")
+                    ?: System.getenv("UD_KEYSTORE_PASS")
+                    ?: "ultimatedisplay-update-key"
+            }
+        }
+    }
+
+    buildTypes {
+        getByName("debug") {
+            if (udKeystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
+        }
+        getByName("release") {
+            isMinifyEnabled = false
+            if (udKeystoreFile.exists()) {
+                signingConfig = signingConfigs.getByName("stable")
+            }
         }
     }
 

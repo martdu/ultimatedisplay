@@ -175,6 +175,16 @@ pub struct TouchPacket {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct ClientDisplayRequest {
+    pub width: u16,
+    pub height: u16,
+    pub dpi: u16,
+    pub fps: u16,
+    pub quality: u8,
+    pub bitrate_mbps: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct FrameHeader {
     pub packet_type: PacketType,
     pub seq: u32,
@@ -360,6 +370,48 @@ pub fn decode_touch_payload(mut payload: Bytes) -> Result<TouchPacket, ProtocolE
         tilt,
     })
 }
+
+pub fn encode_display_config_packet(seq: u32, pts_us: u32, req: ClientDisplayRequest) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 12);
+    FrameHeader {
+        packet_type: PacketType::DisplayConfig,
+        seq,
+        pts_us,
+        payload_len: 12,
+    }
+    .encode_into(&mut out);
+    out.put_u16(req.width);
+    out.put_u16(req.height);
+    out.put_u16(req.dpi);
+    out.put_u16(req.fps);
+    out.put_u8(req.quality);
+    out.put_u8(req.bitrate_mbps);
+    out.put_u16(0);
+    out.to_vec()
+}
+
+pub fn decode_display_config_payload(mut payload: Bytes) -> Result<ClientDisplayRequest, ProtocolError> {
+    if payload.len() < 10 {
+        return Err(ProtocolError::Truncated {
+            expected: 10,
+            actual: payload.len(),
+        });
+    }
+    let width = payload.get_u16();
+    let height = payload.get_u16();
+    let dpi = payload.get_u16();
+    let fps = payload.get_u16();
+    let quality = payload.get_u8();
+    let bitrate_mbps = payload.get_u8();
+    Ok(ClientDisplayRequest {
+        width,
+        height,
+        dpi,
+        fps,
+        quality,
+        bitrate_mbps,
+    })
+}
 `,
     },
     {
@@ -396,7 +448,7 @@ pub mod usb_aoa;
 use bytes::Bytes;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
-use ultimatedisplay_protocol::TouchPacket;
+use ultimatedisplay_protocol::{ClientDisplayRequest, TouchPacket};
 
 #[derive(Clone)]
 pub struct StreamHub {
@@ -415,11 +467,12 @@ pub enum InputCommand {
     Nav(u8),
     RequestKeyframe,
     SetJpegMode(bool),
+    SetDisplayConfig(ClientDisplayRequest),
 }
 
 impl StreamHub {
     pub fn new() -> (Self, mpsc::UnboundedReceiver<InputCommand>) {
-        let (video_tx, _) = broadcast::channel(8);
+        let (video_tx, _) = broadcast::channel(4);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         (
             Self {
@@ -491,7 +544,9 @@ impl StreamHub {
 use bytes::{Bytes, BytesMut};
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{
+    decode_display_config_payload, decode_touch_payload, FrameHeader, PacketType, HEADER_LEN,
+};
 
 pub struct UsbAoaLink {
     fd: RawFd,
@@ -568,6 +623,11 @@ impl UsbAoaLink {
                         PacketType::KeyframeRequest => {
                             let _ = hub.input_tx.send(InputCommand::RequestKeyframe);
                         }
+                        PacketType::DisplayConfig => {
+                            if let Ok(req) = decode_display_config_payload(payload) {
+                                let _ = hub.input_tx.send(InputCommand::SetDisplayConfig(req));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -612,7 +672,9 @@ use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use ultimatedisplay_protocol::{
+    decode_display_config_payload, decode_touch_payload, FrameHeader, PacketType, HEADER_LEN,
+};
 
 const EMBEDDED_WEB_CLIENT: &str = include_str!("../../../web-client/index.html");
 
@@ -667,6 +729,8 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
     let input_tx = hub.input_tx.clone();
     let initial_csd = hub.get_framed_csd();
     let initial_kf = hub.get_last_keyframe();
+    let initial_jpeg = hub.get_last_jpeg();
+    let input_tx_loop = input_tx.clone();
     let _ = input_tx.send(InputCommand::SetJpegMode(false));
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
@@ -680,9 +744,26 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
             if writer.write_all(&kf).await.is_err() {
                 return;
             }
+        } else if let Some(jpg) = initial_jpeg {
+            if writer.write_all(&jpg).await.is_err() {
+                return;
+            }
         }
-        while let Ok(frame) = video_rx.recv().await {
-            if writer.write_all(&frame).await.is_err() {
+        loop {
+            let mut latest = match video_rx.recv().await {
+                Ok(frame) => frame,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let _ = input_tx_loop.send(InputCommand::RequestKeyframe);
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            if latest.len() > 3 && latest[3] == PacketType::JpegFrame as u8 {
+                while let Ok(newer) = video_rx.try_recv() {
+                    latest = newer;
+                }
+            }
+            if writer.write_all(&latest).await.is_err() {
                 break;
             }
         }
@@ -761,14 +842,19 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
             }
         }
         loop {
-            match video_rx.recv().await {
-                Ok(frame) => {
-                    if ws_tx.send(Message::Binary(frame)).await.is_err() {
-                        break;
-                    }
-                }
+            let mut latest = match video_rx.recv().await {
+                Ok(frame) => frame,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
+            // Bei gestauten JPEG-Frames (0x12) immer direkt zum allerneuesten Frame springen -> minimale Latenz!
+            if latest.len() > 3 && latest[3] == PacketType::JpegFrame as u8 {
+                while let Ok(newer) = video_rx.try_recv() {
+                    latest = newer;
+                }
+            }
+            if ws_tx.send(Message::Binary(latest)).await.is_err() {
+                break;
             }
         }
     });
@@ -809,6 +895,11 @@ fn dispatch_input_packet(
             }
             let _ = tx.send(InputCommand::RequestKeyframe);
         }
+        PacketType::DisplayConfig => {
+            if let Ok(req) = decode_display_config_payload(payload) {
+                let _ = tx.send(InputCommand::SetDisplayConfig(req));
+            }
+        }
         _ => {}
     }
 }
@@ -826,13 +917,15 @@ use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use ultimatedisplay_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 
-pub async fn connect_and_stream<F>(
+pub async fn connect_and_stream<F, J>(
     host_addr: &str,
     mut touch_rx: mpsc::UnboundedReceiver<Vec<u8>>,
     mut on_video_frame: F,
+    mut on_jpeg_frame: J,
 ) -> std::io::Result<()>
 where
     F: FnMut(u32, bool, bool, &[u8]) + Send + 'static,
+    J: FnMut(u32, &[u8]) + Send + 'static,
 {
     let stream = TcpStream::connect(host_addr).await?;
     stream.set_nodelay(true)?;
@@ -849,13 +942,16 @@ where
     });
 
     let mut hdr_buf = [0u8; HEADER_LEN];
-    let mut payload_buf = BytesMut::with_capacity(256 * 1024);
+    let mut payload_buf = BytesMut::with_capacity(512 * 1024);
 
     while reader.read_exact(&mut hdr_buf).await.is_ok() {
         let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
             break;
         };
         let len = hdr.payload_len as usize;
+        if len > 16 * 1024 * 1024 {
+            break;
+        }
         payload_buf.resize(len, 0);
         if reader.read_exact(&mut payload_buf[..len]).await.is_err() {
             break;
@@ -865,6 +961,8 @@ where
             let is_keyframe = (flags & 0x01) != 0;
             let is_csd = (flags & 0x02) != 0;
             on_video_frame(hdr.pts_us, is_keyframe, is_csd, &payload_buf[4..len]);
+        } else if hdr.packet_type == PacketType::JpegFrame && len > 0 {
+            on_jpeg_frame(hdr.pts_us, &payload_buf[..len]);
         }
     }
 
@@ -914,8 +1012,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use ultimatedisplay_protocol::{
-    encode_jpeg_frame, encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix,
-    ToolType, TouchAction, TouchPacket, VideoCodec,
+    encode_display_config_packet, encode_jpeg_frame, encode_nav_packet, encode_touch_packet,
+    encode_video_frame_with_prefix, ClientDisplayRequest, ToolType, TouchAction, TouchPacket,
+    VideoCodec,
 };
 use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
 
@@ -1032,6 +1131,21 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'l
                             "onSetJpegMode",
                             "(Z)V",
                             &[JValue::Bool(if enabled { 1 } else { 0 })],
+                        );
+                    }
+                    InputCommand::SetDisplayConfig(req) => {
+                        let _ = thread_env.call_method(
+                            cb_ref.as_obj(),
+                            "onDisplayConfig",
+                            "(IIIIII)V",
+                            &[
+                                JValue::Int(req.width as jint),
+                                JValue::Int(req.height as jint),
+                                JValue::Int(req.dpi as jint),
+                                JValue::Int(req.fps as jint),
+                                JValue::Int(req.quality as jint),
+                                JValue::Int(req.bitrate_mbps as jint),
+                            ],
                         );
                     }
                     InputCommand::Key { .. } => {}
@@ -1168,26 +1282,49 @@ pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_startL
 
     let handle = runtime().spawn(async move {
         let vm_cb = Arc::clone(&vm);
+        let vm_jpg = Arc::clone(&vm);
         let cb_frame = cb_ref.clone();
-        let res = lan_client::connect_and_stream(&addr, touch_rx, move |pts_us, is_key, is_csd, nal| {
-            if let Ok(mut thread_env) = vm_cb.attach_current_thread() {
-                if let Ok(jarr) = thread_env.byte_array_from_slice(nal) {
-                    let obj: JObject = jarr.into();
-                    let _ = thread_env.call_method(
-                        cb_frame.as_obj(),
-                        "onVideoFrame",
-                        "([BIJZZ)V",
-                        &[
-                            JValue::Object(&obj),
-                            JValue::Int(nal.len() as jint),
-                            JValue::Long(pts_us as jlong),
-                            JValue::Bool(if is_key { 1 } else { 0 }),
-                            JValue::Bool(if is_csd { 1 } else { 0 }),
-                        ],
-                    );
+        let cb_jpg = cb_ref.clone();
+        let res = lan_client::connect_and_stream(
+            &addr,
+            touch_rx,
+            move |pts_us, is_key, is_csd, nal| {
+                if let Ok(mut thread_env) = vm_cb.attach_current_thread() {
+                    if let Ok(jarr) = thread_env.byte_array_from_slice(nal) {
+                        let obj: JObject = jarr.into();
+                        let _ = thread_env.call_method(
+                            cb_frame.as_obj(),
+                            "onVideoFrame",
+                            "([BIJZZ)V",
+                            &[
+                                JValue::Object(&obj),
+                                JValue::Int(nal.len() as jint),
+                                JValue::Long(pts_us as jlong),
+                                JValue::Bool(if is_key { 1 } else { 0 }),
+                                JValue::Bool(if is_csd { 1 } else { 0 }),
+                            ],
+                        );
+                    }
                 }
-            }
-        })
+            },
+            move |pts_us, jpg| {
+                if let Ok(mut thread_env) = vm_jpg.attach_current_thread() {
+                    if let Ok(jarr) = thread_env.byte_array_from_slice(jpg) {
+                        let obj: JObject = jarr.into();
+                        let _ = thread_env.call_method(
+                            cb_jpg.as_obj(),
+                            "onJpegFrame",
+                            "([BIJ)V",
+                            &[
+                                JValue::Object(&obj),
+                                JValue::Int(jpg.len() as jint),
+                                JValue::Long(pts_us as jlong),
+                            ],
+                        );
+                    }
+                }
+            },
+        )
         .await;
 
         if let Ok(mut thread_env) = vm.attach_current_thread() {
@@ -1281,6 +1418,35 @@ pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_sendNa
     let Some(tx) = tx_opt else { return };
     let seq = TOUCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let _ = tx.send(encode_nav_packet(seq, 0, (nav_cmd & 0xFF) as u8));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_sendDisplayConfig<'local>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    width: jint,
+    height: jint,
+    dpi: jint,
+    fps: jint,
+    quality: jint,
+    bitrate_mbps: jint,
+) {
+    let tx_opt = receiver_tx_slot().lock().ok().and_then(|g| g.clone());
+    let Some(tx) = tx_opt else { return };
+    let seq = TOUCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pkt = encode_display_config_packet(
+        seq,
+        0,
+        ClientDisplayRequest {
+            width: width.clamp(800, 3840) as u16,
+            height: height.clamp(600, 2400) as u16,
+            dpi: dpi.clamp(120, 480) as u16,
+            fps: fps.clamp(30, 120) as u16,
+            quality: quality.clamp(40, 95) as u8,
+            bitrate_mbps: bitrate_mbps.clamp(4, 50) as u8,
+        },
+    );
+    let _ = tx.send(pkt);
 }
 `,
     },

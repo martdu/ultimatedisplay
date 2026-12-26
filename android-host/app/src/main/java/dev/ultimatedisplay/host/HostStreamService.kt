@@ -78,14 +78,21 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val manualPort = intent?.getIntExtra("manual_connect_port", -1)?.takeIf { it > 0 }
+        val startW = intent?.getIntExtra("width", activeWidth)?.takeIf { it >= 800 } ?: activeWidth
+        val startH = intent?.getIntExtra("height", activeHeight)?.takeIf { it >= 600 } ?: activeHeight
+        val startDpi = intent?.getIntExtra("dpi", activeDpi)?.takeIf { it >= 120 } ?: activeDpi
+        activeWidth = startW
+        activeHeight = startH
+        activeDpi = startDpi
+
         Thread({
             try {
                 val adb = LocalAdbManager.getInstance(applicationContext)
                 val res = adb.launchShellDesktopDaemon(
                     context = applicationContext,
-                    width = 1920,
-                    height = 1200,
-                    dpi = 240,
+                    width = startW,
+                    height = startH,
+                    dpi = startDpi,
                     ipcPort = IPC_PORT,
                     manualConnectPort = manualPort
                 ) { line ->
@@ -109,6 +116,10 @@ class HostStreamService : Service(), RemoteInputCallback {
                 while (serviceRunning.get()) {
                     val client = ss.accept()
                     client.tcpNoDelay = true
+                    try {
+                        client.receiveBufferSize = 512 * 1024
+                    } catch (_: Throwable) {
+                    }
                     handleDaemonConnection(client)
                 }
             } catch (_: Throwable) {
@@ -124,14 +135,19 @@ class HostStreamService : Service(), RemoteInputCallback {
         daemonSocket = socket
         daemonCmdOut = DataOutputStream(BufferedOutputStream(socket.getOutputStream(), 8192))
         daemonConnected = true
+        activeInstance = this
 
-        // Falls Browser bereits verbunden ist, sofort JPEG-Modus an den Daemon durchreichen
+        // Falls Browser/Client bereits Modus oder Auflösung angefordert hat, sofort an den Daemon senden
         if (wantsJpegMode) {
             sendDaemonSetJpeg(true)
         }
+        if (hasPendingReconfig) {
+            hasPendingReconfig = false
+            sendDaemonReconfig(activeWidth, activeHeight, activeDpi, activeFps, activeQuality, activeBitrateMbps)
+        }
 
-        val inStream = DataInputStream(BufferedInputStream(socket.getInputStream(), 256 * 1024))
-        var directBuf = ByteBuffer.allocateDirect(512 * 1024)
+        val inStream = DataInputStream(BufferedInputStream(socket.getInputStream(), 512 * 1024))
+        var directBuf = ByteBuffer.allocateDirect(1024 * 1024)
 
         try {
             while (serviceRunning.get()) {
@@ -268,6 +284,35 @@ class HostStreamService : Service(), RemoteInputCallback {
         sendDaemonSetJpeg(enabled)
     }
 
+    override fun onDisplayConfig(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        quality: Int,
+        bitrateMbps: Int
+    ) {
+        val cleanW = (((width.coerceIn(800, 3840) + 4) / 8) * 8)
+        val cleanH = (((height.coerceIn(600, 2400) + 4) / 8) * 8)
+        val cleanDpi = if (dpi in 120..480) dpi else ((cleanW / 1920f) * 210f).toInt().coerceIn(160, 420)
+        val cleanFps = fps.coerceIn(30, 120)
+        val cleanQ = if (quality in 40..95) quality else activeQuality
+        val cleanBr = if (bitrateMbps in 4..50) bitrateMbps else activeBitrateMbps
+
+        activeWidth = cleanW
+        activeHeight = cleanH
+        activeDpi = cleanDpi
+        activeFps = cleanFps
+        activeQuality = cleanQ
+        activeBitrateMbps = cleanBr
+
+        if (daemonConnected) {
+            sendDaemonReconfig(cleanW, cleanH, cleanDpi, cleanFps, cleanQ, cleanBr)
+        } else {
+            hasPendingReconfig = true
+        }
+    }
+
     private fun sendDaemonSetJpeg(enabled: Boolean) {
         synchronized(daemonWriteLock) {
             val out = daemonCmdOut ?: return
@@ -280,7 +325,32 @@ class HostStreamService : Service(), RemoteInputCallback {
         }
     }
 
+    private fun sendDaemonReconfig(
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fps: Int,
+        quality: Int,
+        bitrateMbps: Int
+    ) {
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_RECONFIG)
+                out.writeInt(width)
+                out.writeInt(height)
+                out.writeInt(dpi)
+                out.writeInt(fps)
+                out.writeInt(quality)
+                out.writeInt(bitrateMbps)
+                out.flush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     override fun onDestroy() {
+        activeInstance = null
         serviceRunning.set(false)
         isRunning = false
         daemonConnected = false
@@ -354,6 +424,37 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var desktopStatus: String = "Bereit"
+
+        @Volatile
+        var activeWidth: Int = 1920
+
+        @Volatile
+        var activeHeight: Int = 1200
+
+        @Volatile
+        var activeDpi: Int = 240
+
+        @Volatile
+        var activeFps: Int = 60
+
+        @Volatile
+        var activeQuality: Int = 80
+
+        @Volatile
+        var activeBitrateMbps: Int = 24
+
+        @Volatile
+        var hasPendingReconfig: Boolean = false
+
+        @Volatile
+        var activeInstance: HostStreamService? = null
+
+        fun requestResolutionFromHost(width: Int, height: Int, dpi: Int) {
+            activeWidth = width
+            activeHeight = height
+            activeDpi = dpi
+            activeInstance?.onDisplayConfig(width, height, dpi, activeFps, activeQuality, activeBitrateMbps)
+        }
 
         val sentFrames = AtomicLong(0)
         val jpegFrames = AtomicLong(0)
