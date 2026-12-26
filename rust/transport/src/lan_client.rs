@@ -1,8 +1,8 @@
 use bytes::BytesMut;
-use ultimatedisplay_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use ultimatedisplay_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 
 pub async fn connect_and_stream<F>(
     host_addr: &str,
@@ -16,7 +16,6 @@ where
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
 
-    // Beim Start sofort ein frisches Keyframe anfordern
     let _ = writer.write_all(&encode_keyframe_request(1)).await;
 
     let tx_task = tokio::spawn(async move {

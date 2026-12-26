@@ -1,8 +1,8 @@
 use crate::{InputCommand, StreamHub};
 use bytes::{Bytes, BytesMut};
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 
 pub struct UsbAoaLink {
     fd: RawFd,
@@ -23,7 +23,7 @@ impl UsbAoaLink {
         std::thread::Builder::new()
             .name("db-usb-tx".into())
             .spawn(move || {
-                // Direkt beim Verbinden CSD + Keyframe schicken
+                let _ = input_tx.send(InputCommand::SetJpegMode(false));
                 if let Some(csd) = hub_tx.get_framed_csd() {
                     let _ = write_all_fd(fd_tx, &csd);
                 }

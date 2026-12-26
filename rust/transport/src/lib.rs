@@ -3,12 +3,10 @@ pub mod lan_server;
 pub mod usb_aoa;
 
 use bytes::Bytes;
-use ultimatedisplay_protocol::TouchPacket;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
+use ultimatedisplay_protocol::TouchPacket;
 
-/// Gemeinsamer Frame-Bus zwischen Hardware-Encoder (Pixel 9a) und allen verbundenen Clients.
-/// Speichert SPS/PPS/VPS-Header (CSD) und letztes Keyframe für verzögerungsfreien Sofortstart.
 #[derive(Clone)]
 pub struct StreamHub {
     pub video_tx: broadcast::Sender<Bytes>,
@@ -16,6 +14,7 @@ pub struct StreamHub {
     pub raw_csd: Arc<Mutex<Option<Bytes>>>,
     pub framed_csd: Arc<Mutex<Option<Bytes>>>,
     pub last_keyframe: Arc<Mutex<Option<Bytes>>>,
+    pub last_jpeg: Arc<Mutex<Option<Bytes>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,6 +23,7 @@ pub enum InputCommand {
     Key { key_code: u16, is_down: bool, meta_state: u32 },
     Nav(u8),
     RequestKeyframe,
+    SetJpegMode(bool),
 }
 
 impl StreamHub {
@@ -37,6 +37,7 @@ impl StreamHub {
                 raw_csd: Arc::new(Mutex::new(None)),
                 framed_csd: Arc::new(Mutex::new(None)),
                 last_keyframe: Arc::new(Mutex::new(None)),
+                last_jpeg: Arc::new(Mutex::new(None)),
             },
             input_rx,
         )
@@ -70,6 +71,16 @@ impl StreamHub {
 
     pub fn get_last_keyframe(&self) -> Option<Bytes> {
         self.last_keyframe.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn store_last_jpeg(&self, pkt: Bytes) {
+        if let Ok(mut guard) = self.last_jpeg.lock() {
+            *guard = Some(pkt);
+        }
+    }
+
+    pub fn get_last_jpeg(&self) -> Option<Bytes> {
+        self.last_jpeg.lock().ok().and_then(|g| g.clone())
     }
 
     #[inline]

@@ -5,11 +5,6 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.os.SystemClock
 
-/**
- * Übersetzt die 28-Byte Rust-Touch-Pakete vom Browser oder Tablet in echte
- * Tipps, Zieh- und Scroll-Gesten gezielt auf dem zweiten Bildschirm (displayId).
- * Funktioniert ohne Root und ohne ADB, sobald der Bedienungshilfen-Dienst aktiv ist.
- */
 class TouchInjector(
     private val displayWidth: Int,
     private val displayHeight: Int,
@@ -17,8 +12,6 @@ class TouchInjector(
 ) {
     private var activePath: Path? = null
     private var downTimeMs: Long = 0L
-    private var startX: Float = 0f
-    private var startY: Float = 0f
 
     fun handleRemoteTouch(
         action: Int,
@@ -38,14 +31,12 @@ class TouchInjector(
         when (action) {
             0 -> { // DOWN
                 downTimeMs = now
-                startX = px
-                startY = py
                 activePath = Path().apply { moveTo(px, py) }
             }
             1 -> { // MOVE
                 activePath?.lineTo(px, py)
             }
-            2 -> { // UP -> komplette Tap- oder Swipe-Geste auf Display #2 ausführen
+            2 -> { // UP
                 val path = activePath ?: Path().apply { moveTo(px, py) }
                 path.lineTo(px, py)
                 val durationMs = (now - downTimeMs).coerceIn(25L, 900L)

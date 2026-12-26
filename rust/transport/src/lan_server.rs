@@ -1,11 +1,11 @@
 use crate::{InputCommand, StreamHub};
 use bytes::Bytes;
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 
 const EMBEDDED_WEB_CLIENT: &str = include_str!("../../../web-client/index.html");
 
@@ -15,7 +15,6 @@ pub async fn start_lan_servers(
     device_name: &str,
     hub: StreamHub,
 ) -> std::io::Result<()> {
-    // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch im WLAN findet
     if let Ok(mdns) = ServiceDaemon::new() {
         let service_type = "_ultimatedisplay._tcp.local.";
         let host_label = format!("{}.local.", device_name.replace(' ', "-"));
@@ -33,7 +32,6 @@ pub async fn start_lan_servers(
         }
     }
 
-    // 2. Native Low-Latency TCP Server für Android-Receiver (OnePlus Pad 3)
     let native_listener = TcpListener::bind(("0.0.0.0", native_port)).await?;
     let hub_native = hub.clone();
     tokio::spawn(async move {
@@ -44,7 +42,6 @@ pub async fn start_lan_servers(
         }
     });
 
-    // 3. HTTP + WebSocket Server für beliebige Browser im lokalen Netzwerk
     let ws_listener = TcpListener::bind(("0.0.0.0", ws_port)).await?;
     tokio::spawn(async move {
         while let Ok((stream, _addr)) = ws_listener.accept().await {
@@ -63,6 +60,7 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
     let input_tx = hub.input_tx.clone();
     let initial_csd = hub.get_framed_csd();
     let initial_kf = hub.get_last_keyframe();
+    let _ = input_tx.send(InputCommand::SetJpegMode(false));
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let tx_task = tokio::spawn(async move {
@@ -123,18 +121,29 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
     let mut video_rx = hub.video_tx.subscribe();
     let input_tx = hub.input_tx.clone();
     let initial_kf = hub.get_last_keyframe();
+    let initial_jpeg = hub.get_last_jpeg();
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let send_loop = tokio::spawn(async move {
-        // Sofort letztes Self-Contained Keyframe ([SPS][PPS][IDR]) senden -> kein schwarzer Bildschirm!
         if let Some(kf) = initial_kf {
             if ws_tx.send(Message::Binary(kf)).await.is_err() {
                 return;
             }
         }
-        while let Ok(frame) = video_rx.recv().await {
-            if ws_tx.send(Message::Binary(frame)).await.is_err() {
-                break;
+        if let Some(jpg) = initial_jpeg {
+            if ws_tx.send(Message::Binary(jpg)).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            match video_rx.recv().await {
+                Ok(frame) => {
+                    if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -168,6 +177,11 @@ fn dispatch_input_packet(
             let _ = tx.send(InputCommand::Nav(payload[0]));
         }
         PacketType::KeyframeRequest => {
+            if payload.first() == Some(&2) {
+                let _ = tx.send(InputCommand::SetJpegMode(true));
+            } else if payload.first() == Some(&1) {
+                let _ = tx.send(InputCommand::SetJpegMode(false));
+            }
             let _ = tx.send(InputCommand::RequestKeyframe);
         }
         _ => {}

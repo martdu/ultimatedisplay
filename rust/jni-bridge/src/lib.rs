@@ -1,10 +1,5 @@
 use bytes::{Bytes, BytesMut};
-use ultimatedisplay_protocol::{
-    encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix, ToolType, TouchAction,
-    TouchPacket, VideoCodec,
-};
-use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
-use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JByteBuffer, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -12,13 +7,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use ultimatedisplay_protocol::{
+    encode_jpeg_frame, encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix,
+    ToolType, TouchAction, TouchPacket, VideoCodec,
+};
+use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static HUB: OnceLock<StreamHub> = OnceLock::new();
 static FRAME_SEQ: AtomicU32 = AtomicU32::new(1);
 static TOUCH_SEQ: AtomicU32 = AtomicU32::new(1);
 
-// Receiver-Client State (OnePlus Pad 3)
 static RECEIVER_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> = OnceLock::new();
 static RECEIVER_TASK: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
 
@@ -121,6 +120,14 @@ pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_startHostEngin
                             &[],
                         );
                     }
+                    InputCommand::SetJpegMode(enabled) => {
+                        let _ = thread_env.call_method(
+                            cb_ref.as_obj(),
+                            "onSetJpegMode",
+                            "(Z)V",
+                            &[JValue::Bool(if enabled { 1 } else { 0 })],
+                        );
+                    }
                     InputCommand::Key { .. } => {}
                 }
             }
@@ -141,7 +148,6 @@ pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_attachUsbFd<'l
     }
 }
 
-/// ZERO-COPY Hot-Path mit automatischem SPS/PPS-Caching und Keyframe-Vorsatz.
 #[no_mangle]
 pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_pushEncodedFrame<'local>(
     env: JNIEnv<'local>,
@@ -181,7 +187,6 @@ pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_pushEncodedFra
         return;
     }
 
-    // Bei jedem Keyframe SPS/PPS direkt voranstellen -> Browser & Tablet starten sofort ohne Schwarzbild
     let cached_csd = if key { hub.get_raw_csd() } else { None };
     let prefix_ref = cached_csd.as_deref();
     let mut framed = BytesMut::with_capacity(20 + nal_slice.len() + prefix_ref.map_or(0, |p| p.len()));
@@ -190,6 +195,26 @@ pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_pushEncodedFra
     if key {
         hub.store_last_keyframe(frozen.clone());
     }
+    hub.publish_video_packet(frozen);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_pushJpegFrame<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    jpeg_array: JByteArray<'local>,
+    pts_us: jlong,
+) {
+    let Some(hub) = HUB.get() else { return };
+    let Ok(bytes) = env.convert_byte_array(jpeg_array) else {
+        return;
+    };
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pts = (pts_us & 0xFFFF_FFFF) as u32;
+    let mut framed = BytesMut::with_capacity(16 + bytes.len());
+    encode_jpeg_frame(seq, pts, &bytes, &mut framed);
+    let frozen = framed.freeze();
+    hub.store_last_jpeg(frozen.clone());
     hub.publish_video_packet(frozen);
 }
 
@@ -224,7 +249,6 @@ pub extern "system" fn Java_dev_ultimatedisplay_receiver_ReceiverNativeBridge_st
         Err(_) => return 0,
     };
 
-    // Vorherige Verbindung sauber beenden
     if let Ok(mut guard) = receiver_task_slot().lock() {
         if let Some(handle) = guard.take() {
             handle.abort();

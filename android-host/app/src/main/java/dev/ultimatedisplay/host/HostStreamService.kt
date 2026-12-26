@@ -1,5 +1,6 @@
 package dev.ultimatedisplay.host
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,9 +9,7 @@ import android.content.Intent
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -18,16 +17,23 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     private var displayEngine: VirtualDisplayEngine? = null
     private var touchInjector: TouchInjector? = null
-    private var presentation: SecondaryDesktopPresentation? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
         startForegroundNotification()
 
+        // WICHTIG: Rust-Hub ZUERST starten, damit der allererste SPS/PPS-Header nie verworfen wird!
+        NativeBridge.startHostEngine(
+            nativePort = 8764,
+            wsPort = 8765,
+            deviceName = Build.MODEL ?: "Pixel-9a",
+            callback = this
+        )
+
         val engine = VirtualDisplayEngine(this)
         val displayId = engine.start()
         displayEngine = engine
+        activeEngine = engine
         activeDisplayId = displayId
         isRunning = true
 
@@ -35,22 +41,6 @@ class HostStreamService : Service(), RemoteInputCallback {
             displayWidth = 1920,
             displayHeight = 1200,
             displayIdProvider = { engine.secondaryDisplayId }
-        )
-
-        val lanUrl = "http://${findLanIpAddress()}:8765"
-        engine.display?.let { secondaryDisplay ->
-            mainHandler.post {
-                presentation = SecondaryDesktopPresentation(this, secondaryDisplay, lanUrl).apply {
-                    show()
-                }
-            }
-        }
-
-        NativeBridge.startHostEngine(
-            nativePort = 8764,
-            wsPort = 8765,
-            deviceName = Build.MODEL ?: "Pixel-9a",
-            callback = this
         )
 
         attachUsbAccessoryIfPresent()
@@ -89,13 +79,14 @@ class HostStreamService : Service(), RemoteInputCallback {
         displayEngine?.requestSyncFrame()
     }
 
+    override fun onSetJpegMode(enabled: Boolean) {
+        displayEngine?.setJpegMode(enabled)
+    }
+
     override fun onDestroy() {
         isRunning = false
         activeDisplayId = -1
-        mainHandler.post {
-            presentation?.dismiss()
-            presentation = null
-        }
+        activeEngine = null
         displayEngine?.stop()
         super.onDestroy()
     }
@@ -122,6 +113,9 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var activeDisplayId: Int = -1
+
+        @Volatile
+        var activeEngine: VirtualDisplayEngine? = null
 
         fun findLanIpAddress(): String {
             return try {

@@ -21,7 +21,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -38,7 +38,7 @@ strip = "symbols"
       name: 'Cargo.toml',
       category: 'rust-protocol',
       language: 'toml',
-      summary: 'Zero-Copy Binärprotokoll für Video-NALUs, Touch, Stylus und Navigation.',
+      summary: 'Zero-Copy Binärprotokoll für H.264/HEVC-NALUs, HTTP-JPEG-Frames, Touch & Navigation.',
       content: `[package]
 name = "ultimatedisplay-protocol"
 version.workspace = true
@@ -54,7 +54,7 @@ thiserror = "2.0"
       name: 'lib.rs',
       category: 'rust-protocol',
       language: 'rust',
-      summary: 'Kompaktes 16-Byte Framing + Encoder/Decoder für Video, 28-Byte Touch & Navigation.',
+      summary: 'Kompaktes 16-Byte Framing für H.264/HEVC (0x10), JPEG-Browser-Stream (0x12), Touch (0x20) & Nav (0x22).',
       content: `use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
@@ -84,6 +84,7 @@ pub enum PacketType {
     DisplayConfig = 0x02,
     VideoFrame = 0x10,
     KeyframeRequest = 0x11,
+    JpegFrame = 0x12,
     TouchEvent = 0x20,
     KeyEvent = 0x21,
     NavAction = 0x22,
@@ -100,6 +101,7 @@ impl TryFrom<u8> for PacketType {
             0x02 => Ok(Self::DisplayConfig),
             0x10 => Ok(Self::VideoFrame),
             0x11 => Ok(Self::KeyframeRequest),
+            0x12 => Ok(Self::JpegFrame),
             0x20 => Ok(Self::TouchEvent),
             0x21 => Ok(Self::KeyEvent),
             0x22 => Ok(Self::NavAction),
@@ -220,7 +222,6 @@ impl FrameHeader {
     }
 }
 
-/// Verpackt eine Hardware-Encoder-Access-Unit (optional mit vorangestellten SPS/PPS-Headern).
 pub fn encode_video_frame_with_prefix(
     seq: u32,
     pts_us: u32,
@@ -236,13 +237,13 @@ pub fn encode_video_frame_with_prefix(
     let payload_len = (4 + prefix_len + nal_bytes.len()) as u32;
     out.reserve(HEADER_LEN + payload_len as usize);
 
-    let header = FrameHeader {
+    FrameHeader {
         packet_type: PacketType::VideoFrame,
         seq,
         pts_us,
         payload_len,
-    };
-    header.encode_into(out);
+    }
+    .encode_into(out);
 
     let mut flags = 0u8;
     if is_keyframe {
@@ -258,6 +259,21 @@ pub fn encode_video_frame_with_prefix(
         out.put_slice(prefix);
     }
     out.put_slice(nal_bytes);
+}
+
+/// Verpackt ein JPEG-Frame (0x12) für universelle Browser-Kompatibilität über unverschlüsseltes LAN-HTTP.
+pub fn encode_jpeg_frame(seq: u32, pts_us: u32, jpeg_bytes: &[u8], out: &mut BytesMut) {
+    out.clear();
+    let payload_len = jpeg_bytes.len() as u32;
+    out.reserve(HEADER_LEN + jpeg_bytes.len());
+    FrameHeader {
+        packet_type: PacketType::JpegFrame,
+        seq,
+        pts_us,
+        payload_len,
+    }
+    .encode_into(out);
+    out.put_slice(jpeg_bytes);
 }
 
 pub fn encode_touch_packet(seq: u32, pts_us: u32, t: TouchPacket) -> Vec<u8> {
@@ -296,14 +312,15 @@ pub fn encode_nav_packet(seq: u32, pts_us: u32, nav_cmd: u8) -> Vec<u8> {
 }
 
 pub fn encode_keyframe_request(seq: u32) -> Vec<u8> {
-    let mut out = BytesMut::with_capacity(HEADER_LEN);
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 1);
     FrameHeader {
         packet_type: PacketType::KeyframeRequest,
         seq,
         pts_us: 0,
-        payload_len: 0,
+        payload_len: 1,
     }
     .encode_into(&mut out);
+    out.put_u8(1); // 1 = Hardware H.264/HEVC
     out.to_vec()
 }
 
@@ -371,18 +388,16 @@ mdns-sd = "0.13"
       name: 'lib.rs',
       category: 'rust-transport',
       language: 'rust',
-      summary: 'Zentraler Broadcast-Hub mit SPS/PPS-Cache für sofortiges Bild bei jedem neuen Client.',
+      summary: 'Zentraler Broadcast-Hub mit SPS/PPS-, Keyframe- & JPEG-Cache für sofortiges Bild.',
       content: `pub mod lan_client;
 pub mod lan_server;
 pub mod usb_aoa;
 
 use bytes::Bytes;
-use ultimatedisplay_protocol::TouchPacket;
 use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
+use ultimatedisplay_protocol::TouchPacket;
 
-/// Gemeinsamer Frame-Bus zwischen Hardware-Encoder (Pixel 9a) und allen verbundenen Clients.
-/// Speichert SPS/PPS/VPS-Header (CSD) und letztes Keyframe für verzögerungsfreien Sofortstart.
 #[derive(Clone)]
 pub struct StreamHub {
     pub video_tx: broadcast::Sender<Bytes>,
@@ -390,6 +405,7 @@ pub struct StreamHub {
     pub raw_csd: Arc<Mutex<Option<Bytes>>>,
     pub framed_csd: Arc<Mutex<Option<Bytes>>>,
     pub last_keyframe: Arc<Mutex<Option<Bytes>>>,
+    pub last_jpeg: Arc<Mutex<Option<Bytes>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -398,6 +414,7 @@ pub enum InputCommand {
     Key { key_code: u16, is_down: bool, meta_state: u32 },
     Nav(u8),
     RequestKeyframe,
+    SetJpegMode(bool),
 }
 
 impl StreamHub {
@@ -411,6 +428,7 @@ impl StreamHub {
                 raw_csd: Arc::new(Mutex::new(None)),
                 framed_csd: Arc::new(Mutex::new(None)),
                 last_keyframe: Arc::new(Mutex::new(None)),
+                last_jpeg: Arc::new(Mutex::new(None)),
             },
             input_rx,
         )
@@ -446,6 +464,16 @@ impl StreamHub {
         self.last_keyframe.lock().ok().and_then(|g| g.clone())
     }
 
+    pub fn store_last_jpeg(&self, pkt: Bytes) {
+        if let Ok(mut guard) = self.last_jpeg.lock() {
+            *guard = Some(pkt);
+        }
+    }
+
+    pub fn get_last_jpeg(&self) -> Option<Bytes> {
+        self.last_jpeg.lock().ok().and_then(|g| g.clone())
+    }
+
     #[inline]
     pub fn publish_video_packet(&self, packet: Bytes) {
         let _ = self.video_tx.send(packet);
@@ -461,9 +489,9 @@ impl StreamHub {
       summary: 'Hochperformanter USB-C AOA v2 Bulk-Transport direkt über den Android File-Descriptor.',
       content: `use crate::{InputCommand, StreamHub};
 use bytes::{Bytes, BytesMut};
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 
 pub struct UsbAoaLink {
     fd: RawFd,
@@ -484,7 +512,7 @@ impl UsbAoaLink {
         std::thread::Builder::new()
             .name("db-usb-tx".into())
             .spawn(move || {
-                // Direkt beim Verbinden CSD + Keyframe schicken
+                let _ = input_tx.send(InputCommand::SetJpegMode(false));
                 if let Some(csd) = hub_tx.get_framed_csd() {
                     let _ = write_all_fd(fd_tx, &csd);
                 }
@@ -576,15 +604,15 @@ fn read_exact_fd(fd: RawFd, mut dst: &mut [u8]) -> std::io::Result<()> {
       name: 'lan_server.rs',
       category: 'rust-transport',
       language: 'rust',
-      summary: 'Dual-Server auf dem Smartphone: Native TCP_NODELAY + HTTP/WebSocket-Browser-Server mit Sofort-Keyframe.',
+      summary: 'Dual-Server: Native TCP_NODELAY (H.264) + HTTP/WebSocket-Browser-Server mit automatischer JPEG/WebCodecs-Umschaltung.',
       content: `use crate::{InputCommand, StreamHub};
 use bytes::Bytes;
-use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 use futures_util::{SinkExt, StreamExt};
 use mdns_sd::{ServiceDaemon, ServiceInfo};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
+use ultimatedisplay_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
 
 const EMBEDDED_WEB_CLIENT: &str = include_str!("../../../web-client/index.html");
 
@@ -594,7 +622,6 @@ pub async fn start_lan_servers(
     device_name: &str,
     hub: StreamHub,
 ) -> std::io::Result<()> {
-    // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch im WLAN findet
     if let Ok(mdns) = ServiceDaemon::new() {
         let service_type = "_ultimatedisplay._tcp.local.";
         let host_label = format!("{}.local.", device_name.replace(' ', "-"));
@@ -612,7 +639,6 @@ pub async fn start_lan_servers(
         }
     }
 
-    // 2. Native Low-Latency TCP Server für Android-Receiver (OnePlus Pad 3)
     let native_listener = TcpListener::bind(("0.0.0.0", native_port)).await?;
     let hub_native = hub.clone();
     tokio::spawn(async move {
@@ -623,7 +649,6 @@ pub async fn start_lan_servers(
         }
     });
 
-    // 3. HTTP + WebSocket Server für beliebige Browser im lokalen Netzwerk
     let ws_listener = TcpListener::bind(("0.0.0.0", ws_port)).await?;
     tokio::spawn(async move {
         while let Ok((stream, _addr)) = ws_listener.accept().await {
@@ -642,6 +667,7 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
     let input_tx = hub.input_tx.clone();
     let initial_csd = hub.get_framed_csd();
     let initial_kf = hub.get_last_keyframe();
+    let _ = input_tx.send(InputCommand::SetJpegMode(false));
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let tx_task = tokio::spawn(async move {
@@ -702,18 +728,29 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
     let mut video_rx = hub.video_tx.subscribe();
     let input_tx = hub.input_tx.clone();
     let initial_kf = hub.get_last_keyframe();
+    let initial_jpeg = hub.get_last_jpeg();
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let send_loop = tokio::spawn(async move {
-        // Sofort letztes Self-Contained Keyframe ([SPS][PPS][IDR]) senden -> kein schwarzer Bildschirm!
         if let Some(kf) = initial_kf {
             if ws_tx.send(Message::Binary(kf)).await.is_err() {
                 return;
             }
         }
-        while let Ok(frame) = video_rx.recv().await {
-            if ws_tx.send(Message::Binary(frame)).await.is_err() {
-                break;
+        if let Some(jpg) = initial_jpeg {
+            if ws_tx.send(Message::Binary(jpg)).await.is_err() {
+                return;
+            }
+        }
+        loop {
+            match video_rx.recv().await {
+                Ok(frame) => {
+                    if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
     });
@@ -747,6 +784,11 @@ fn dispatch_input_packet(
             let _ = tx.send(InputCommand::Nav(payload[0]));
         }
         PacketType::KeyframeRequest => {
+            if payload.first() == Some(&2) {
+                let _ = tx.send(InputCommand::SetJpegMode(true));
+            } else if payload.first() == Some(&1) {
+                let _ = tx.send(InputCommand::SetJpegMode(false));
+            }
             let _ = tx.send(InputCommand::RequestKeyframe);
         }
         _ => {}
@@ -761,10 +803,10 @@ fn dispatch_input_packet(
       language: 'rust',
       summary: 'Low-Latency LAN-Receiver-Client für das OnePlus Pad 3 mit sofortigem Touch-Rückkanal.',
       content: `use bytes::BytesMut;
-use ultimatedisplay_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use ultimatedisplay_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 
 pub async fn connect_and_stream<F>(
     host_addr: &str,
@@ -778,7 +820,6 @@ where
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
 
-    // Beim Start sofort ein frisches Keyframe anfordern
     let _ = writer.write_all(&encode_keyframe_request(1)).await;
 
     let tx_task = tokio::spawn(async move {
@@ -844,14 +885,9 @@ log = "0.4"
       name: 'lib.rs',
       category: 'rust-jni',
       language: 'rust',
-      summary: 'Komplette JNI-Brücke für beide Android-Apps: Host Zero-Copy Streaming + Receiver LAN-Client & Touch-Rückkanal.',
+      summary: 'JNI-Brücke für Host (H.264 Zero-Copy + HTTP-JPEG-Fallback) und Receiver (LAN-Client + Touch).',
       content: `use bytes::{Bytes, BytesMut};
-use ultimatedisplay_protocol::{
-    encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix, ToolType, TouchAction,
-    TouchPacket, VideoCodec,
-};
-use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
-use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JByteBuffer, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -859,13 +895,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use ultimatedisplay_protocol::{
+    encode_jpeg_frame, encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix,
+    ToolType, TouchAction, TouchPacket, VideoCodec,
+};
+use ultimatedisplay_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static HUB: OnceLock<StreamHub> = OnceLock::new();
 static FRAME_SEQ: AtomicU32 = AtomicU32::new(1);
 static TOUCH_SEQ: AtomicU32 = AtomicU32::new(1);
 
-// Receiver-Client State (OnePlus Pad 3)
 static RECEIVER_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> = OnceLock::new();
 static RECEIVER_TASK: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
 
@@ -968,6 +1008,14 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'l
                             &[],
                         );
                     }
+                    InputCommand::SetJpegMode(enabled) => {
+                        let _ = thread_env.call_method(
+                            cb_ref.as_obj(),
+                            "onSetJpegMode",
+                            "(Z)V",
+                            &[JValue::Bool(if enabled { 1 } else { 0 })],
+                        );
+                    }
                     InputCommand::Key { .. } => {}
                 }
             }
@@ -988,7 +1036,6 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_attachUsbFd<'local
     }
 }
 
-/// ZERO-COPY Hot-Path mit automatischem SPS/PPS-Caching und Keyframe-Vorsatz.
 #[no_mangle]
 pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_pushEncodedFrame<'local>(
     env: JNIEnv<'local>,
@@ -1028,7 +1075,6 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_pushEncodedFrame<'
         return;
     }
 
-    // Bei jedem Keyframe SPS/PPS direkt voranstellen -> Browser & Tablet starten sofort ohne Schwarzbild
     let cached_csd = if key { hub.get_raw_csd() } else { None };
     let prefix_ref = cached_csd.as_deref();
     let mut framed = BytesMut::with_capacity(20 + nal_slice.len() + prefix_ref.map_or(0, |p| p.len()));
@@ -1037,6 +1083,26 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_pushEncodedFrame<'
     if key {
         hub.store_last_keyframe(frozen.clone());
     }
+    hub.publish_video_packet(frozen);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_pushJpegFrame<'local>(
+    env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    jpeg_array: JByteArray<'local>,
+    pts_us: jlong,
+) {
+    let Some(hub) = HUB.get() else { return };
+    let Ok(bytes) = env.convert_byte_array(jpeg_array) else {
+        return;
+    };
+    let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pts = (pts_us & 0xFFFF_FFFF) as u32;
+    let mut framed = BytesMut::with_capacity(16 + bytes.len());
+    encode_jpeg_frame(seq, pts, &bytes, &mut framed);
+    let frozen = framed.freeze();
+    hub.store_last_jpeg(frozen.clone());
     hub.publish_video_packet(frozen);
 }
 
@@ -1071,7 +1137,6 @@ pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_startL
         Err(_) => return 0,
     };
 
-    // Vorherige Verbindung sauber beenden
     if let Ok(mut guard) = receiver_task_slot().lock() {
         if let Some(handle) = guard.take() {
             handle.abort();

@@ -27,6 +27,7 @@ pub enum PacketType {
     DisplayConfig = 0x02,
     VideoFrame = 0x10,
     KeyframeRequest = 0x11,
+    JpegFrame = 0x12,
     TouchEvent = 0x20,
     KeyEvent = 0x21,
     NavAction = 0x22,
@@ -43,6 +44,7 @@ impl TryFrom<u8> for PacketType {
             0x02 => Ok(Self::DisplayConfig),
             0x10 => Ok(Self::VideoFrame),
             0x11 => Ok(Self::KeyframeRequest),
+            0x12 => Ok(Self::JpegFrame),
             0x20 => Ok(Self::TouchEvent),
             0x21 => Ok(Self::KeyEvent),
             0x22 => Ok(Self::NavAction),
@@ -163,7 +165,6 @@ impl FrameHeader {
     }
 }
 
-/// Verpackt eine Hardware-Encoder-Access-Unit (optional mit vorangestellten SPS/PPS-Headern).
 pub fn encode_video_frame_with_prefix(
     seq: u32,
     pts_us: u32,
@@ -179,13 +180,13 @@ pub fn encode_video_frame_with_prefix(
     let payload_len = (4 + prefix_len + nal_bytes.len()) as u32;
     out.reserve(HEADER_LEN + payload_len as usize);
 
-    let header = FrameHeader {
+    FrameHeader {
         packet_type: PacketType::VideoFrame,
         seq,
         pts_us,
         payload_len,
-    };
-    header.encode_into(out);
+    }
+    .encode_into(out);
 
     let mut flags = 0u8;
     if is_keyframe {
@@ -201,6 +202,21 @@ pub fn encode_video_frame_with_prefix(
         out.put_slice(prefix);
     }
     out.put_slice(nal_bytes);
+}
+
+/// Verpackt ein JPEG-Frame (0x12) für universelle Browser-Kompatibilität über unverschlüsseltes LAN-HTTP.
+pub fn encode_jpeg_frame(seq: u32, pts_us: u32, jpeg_bytes: &[u8], out: &mut BytesMut) {
+    out.clear();
+    let payload_len = jpeg_bytes.len() as u32;
+    out.reserve(HEADER_LEN + jpeg_bytes.len());
+    FrameHeader {
+        packet_type: PacketType::JpegFrame,
+        seq,
+        pts_us,
+        payload_len,
+    }
+    .encode_into(out);
+    out.put_slice(jpeg_bytes);
 }
 
 pub fn encode_touch_packet(seq: u32, pts_us: u32, t: TouchPacket) -> Vec<u8> {
@@ -239,14 +255,15 @@ pub fn encode_nav_packet(seq: u32, pts_us: u32, nav_cmd: u8) -> Vec<u8> {
 }
 
 pub fn encode_keyframe_request(seq: u32) -> Vec<u8> {
-    let mut out = BytesMut::with_capacity(HEADER_LEN);
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 1);
     FrameHeader {
         packet_type: PacketType::KeyframeRequest,
         seq,
         pts_us: 0,
-        payload_len: 0,
+        payload_len: 1,
     }
     .encode_into(&mut out);
+    out.put_u8(1); // 1 = Hardware H.264/HEVC
     out.to_vec()
 }
 

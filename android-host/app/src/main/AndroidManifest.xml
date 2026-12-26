@@ -40,6 +40,14 @@
                 android:resource="@xml/usb_accessory_filter" />
         </activity>
 
+        <activity
+            android:name=".SecondaryDesktopActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
+
         <service
             android:name=".HostStreamService"
             android:exported="false"

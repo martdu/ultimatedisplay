@@ -68,8 +68,8 @@ android {
         applicationId = "${pkg}"
         minSdk = 31
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -111,7 +111,7 @@ dependencies {
       name: 'AndroidManifest.xml',
       category: 'android-host',
       language: 'xml',
-      summary: 'Foreground-Service, USB-C Accessory-Filter, App-Launcher-Query & Bedienungshilfen-Touch-Service.',
+      summary: 'Foreground-Service, SecondaryDesktopActivity für Display #2, USB-C Filter & Bedienungshilfen.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
@@ -153,6 +153,14 @@ dependencies {
                 android:name="android.hardware.usb.action.USB_ACCESSORY_ATTACHED"
                 android:resource="@xml/usb_accessory_filter" />
         </activity>
+
+        <activity
+            android:name=".SecondaryDesktopActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:resizeableActivity="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard"
+            android:theme="@android:style/Theme.Material.NoActionBar.Fullscreen" />
 
         <service
             android:name=".HostStreamService"
@@ -210,7 +218,7 @@ dependencies {
       name: 'NativeBridge.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'JNI-Schnittstelle zu libultimatedisplay.so (DirectByteBuffer Zero-Copy & Touch-Callback).',
+      summary: 'JNI-Schnittstelle zu libultimatedisplay.so (H.264 Zero-Copy, HTTP-JPEG & Touch-Callback).',
       content: `package ${pkg}
 
 import java.nio.ByteBuffer
@@ -227,6 +235,7 @@ interface RemoteInputCallback {
 
     fun onRemoteNav(navCommand: Int)
     fun onRequestKeyframe()
+    fun onSetJpegMode(enabled: Boolean)
 }
 
 object NativeBridge {
@@ -252,6 +261,11 @@ object NativeBridge {
         isCsd: Boolean,
         codecId: Int
     )
+
+    external fun pushJpegFrame(
+        jpegBytes: ByteArray,
+        ptsUs: Long
+    )
 }
 `,
     },
@@ -260,20 +274,28 @@ object NativeBridge {
       name: 'VirtualDisplayEngine.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Erstellt Androids zweiten Bildschirm & koppelt ihn direkt an den Hardware-Encoder (Zero-Copy).',
+      summary: 'Dual-Mode VirtualDisplay: Hardware H.264 für Tablet/WebCodecs + automatischer HTTP-JPEG-Stream für alle Browser.',
       content: `package ${pkg}
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.PixelFormat
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.view.Display
 import android.view.Surface
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class VirtualDisplayEngine(
     private val context: Context,
@@ -285,9 +307,22 @@ class VirtualDisplayEngine(
 ) {
     private var codec: MediaCodec? = null
     private var virtualDisplay: VirtualDisplay? = null
-    private var inputSurface: Surface? = null
-    private val encoderThread = HandlerThread("db-hw-encoder").apply { start() }
+    private var encoderSurface: Surface? = null
+    private var imageReader: ImageReader? = null
+
+    private val encoderThread = HandlerThread("ud-hw-encoder").apply { start() }
     private val encoderHandler = Handler(encoderThread.looper)
+    private val jpegThread = HandlerThread("ud-jpeg-stream").apply { start() }
+    private val jpegHandler = Handler(jpegThread.looper)
+
+    private val jpegModeActive = AtomicBoolean(false)
+    private var lastJpegEncodeMs = 0L
+    private val jpegBaos = ByteArrayOutputStream(96 * 1024)
+
+    val sentFrames = AtomicLong(0)
+
+    val isJpegMode: Boolean
+        get() = jpegModeActive.get()
 
     val display: Display?
         get() = virtualDisplay?.display
@@ -318,7 +353,7 @@ class VirtualDisplayEngine(
                 index: Int,
                 info: MediaCodec.BufferInfo
             ) {
-                if (info.size > 0) {
+                if (info.size > 0 && !jpegModeActive.get()) {
                     val outBuf = mc.getOutputBuffer(index)
                     if (outBuf != null && outBuf.isDirect) {
                         val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
@@ -332,13 +367,35 @@ class VirtualDisplayEngine(
                             isCsd = isCsd,
                             codecId = ${codecId}
                         )
+                        sentFrames.incrementAndGet()
                     }
                 }
                 mc.releaseOutputBuffer(index, false)
             }
 
             override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) = Unit
-            override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) = Unit
+
+            override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) {
+                // SPS/PPS auch explizit aus MediaFormat an Rust senden
+                val csd0 = fmt.getByteBuffer("csd-0")
+                val csd1 = fmt.getByteBuffer("csd-1")
+                if (csd0 != null) {
+                    val total = csd0.remaining() + (csd1?.remaining() ?: 0)
+                    val combined = ByteBuffer.allocateDirect(total)
+                    combined.put(csd0.duplicate())
+                    if (csd1 != null) combined.put(csd1.duplicate())
+                    combined.flip()
+                    NativeBridge.pushEncodedFrame(
+                        directBuffer = combined,
+                        offset = 0,
+                        length = total,
+                        ptsUs = 0L,
+                        isKeyframe = false,
+                        isCsd = true,
+                        codecId = ${codecId}
+                    )
+                }
+            }
         }, encoderHandler)
 
         hwCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
@@ -359,8 +416,82 @@ class VirtualDisplayEngine(
             flags
         )
         codec = hwCodec
-        inputSurface = surface
+        encoderSurface = surface
         return secondaryDisplayId
+    }
+
+    /**
+     * Schaltet das VirtualDisplay nahtlos zwischen Hardware-H.264 (Tablet / WebCodecs)
+     * und universellem HTTP-JPEG-Stream (jeder Browser über unverschlüsseltes LAN-HTTP) um.
+     */
+    fun setJpegMode(enabled: Boolean) {
+        if (jpegModeActive.getAndSet(enabled) == enabled) return
+        jpegHandler.post {
+            val vd = virtualDisplay ?: return@post
+            if (enabled) {
+                if (imageReader == null) {
+                    val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
+                    reader.setOnImageAvailableListener({ ir ->
+                        val img = try {
+                            ir.acquireLatestImage()
+                        } catch (_: Throwable) {
+                            null
+                        } ?: return@setOnImageAvailableListener
+
+                        try {
+                            val now = SystemClock.uptimeMillis()
+                            if (now - lastJpegEncodeMs < 30L) return@setOnImageAvailableListener // ~33 FPS flüssig
+                            lastJpegEncodeMs = now
+
+                            val plane = img.planes[0]
+                            val buffer = plane.buffer
+                            buffer.rewind()
+                            val pixelStride = plane.pixelStride
+                            val rowStride = plane.rowStride
+                            val rowPadding = rowStride - pixelStride * width
+                            val paddedWidth = width + rowPadding / pixelStride
+
+                            val fullBmp = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+                            fullBmp.copyPixelsFromBuffer(buffer)
+                            val cropped = if (paddedWidth != width) {
+                                Bitmap.createBitmap(fullBmp, 0, 0, width, height)
+                            } else {
+                                fullBmp
+                            }
+
+                            // Leicht auf 1280px Breite skalieren für extrem geringe Latenz im WLAN
+                            val targetW = width.coerceAtMost(1280)
+                            val targetH = ((height.toLong() * targetW) / width).toInt().coerceAtLeast(1)
+                            val scaled = if (targetW != width) {
+                                Bitmap.createScaledBitmap(cropped, targetW, targetH, false)
+                            } else {
+                                cropped
+                            }
+
+                            jpegBaos.reset()
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 72, jpegBaos)
+                            val bytes = jpegBaos.toByteArray()
+
+                            if (scaled !== cropped) scaled.recycle()
+                            if (cropped !== fullBmp) cropped.recycle()
+                            fullBmp.recycle()
+
+                            NativeBridge.pushJpegFrame(bytes, now * 1000L)
+                            sentFrames.incrementAndGet()
+                        } catch (_: Throwable) {
+                            // einzelnes Frame überspringen
+                        } finally {
+                            img.close()
+                        }
+                    }, jpegHandler)
+                    imageReader = reader
+                }
+                vd.surface = imageReader?.surface
+            } else {
+                vd.surface = encoderSurface
+                requestSyncFrame()
+            }
+        }
     }
 
     fun requestSyncFrame() {
@@ -370,34 +501,38 @@ class VirtualDisplayEngine(
         try {
             codec?.setParameters(params)
         } catch (_: Throwable) {
-            // ignore if codec stopped
+            // ignore
         }
     }
 
     fun stop() {
+        jpegModeActive.set(false)
         try {
             virtualDisplay?.release()
+            imageReader?.close()
             codec?.stop()
             codec?.release()
-            inputSurface?.release()
+            encoderSurface?.release()
         } catch (_: Throwable) {
-            // ignore cleanup errors
+            // ignore
         } finally {
             virtualDisplay = null
+            imageReader = null
             codec = null
-            inputSurface = null
+            encoderSurface = null
             encoderThread.quitSafely()
+            jpegThread.quitSafely()
         }
     }
 }
 `,
     },
     {
-      path: `android-host/app/src/main/java/${pkgPath}/SecondaryDesktopPresentation.kt`,
-      name: 'SecondaryDesktopPresentation.kt',
+      path: `android-host/app/src/main/java/${pkgPath}/SecondaryDesktopActivity.kt`,
+      name: 'SecondaryDesktopActivity.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Sofort sichtbarer Desktop-Launcher auf Display #2 (verhindert Schwarzbild & startet Apps direkt auf Display #2).',
+      summary: 'Garantierter Zweitbildschirm-Renderer: Activity-gebundene Presentation (Android 12–16 sicher) + optionale Desktop-Activity.',
       content: `package ${pkg}
 
 import android.app.ActivityOptions
@@ -412,41 +547,31 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Display
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.activity.ComponentActivity
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
 /**
- * Rendert sofort eine echte Desktop-Oberfläche + App-Starter auf dem zweiten Bildschirm,
- * sodass im Browser und auf dem Tablet unmittelbar ein klares Bild erscheint und jede
- * installierte App mit einem Tipp direkt auf Display #2 geöffnet werden kann.
+ * Erstellt die gemeinsame Desktop-Oberfläche für den Zweitbildschirm (Display #2)
+ * inklusive Live-Uhr (100ms Takt für konstanten Frame-Fluss), Touch-Test und App-Starter.
  */
-class SecondaryDesktopPresentation(
-    private val hostContext: Context,
-    private val targetDisplay: Display,
-    private val lanUrl: String
-) : Presentation(hostContext, targetDisplay) {
+internal object SecondaryDesktopUi {
+    data class Handles(
+        val root: View,
+        val clockView: TextView,
+        val pulseView: TextView
+    )
 
-    private val uiHandler = Handler(Looper.getMainLooper())
-    private var clockView: TextView? = null
-    private var tapCount = 0
-
-    private val clockTicker = object : Runnable {
-        override fun run() {
-            val fmt = SimpleDateFormat("HH:mm:ss", Locale.GERMANY)
-            clockView?.text = fmt.format(Date())
-            uiHandler.postDelayed(this, 1000L)
-        }
-    }
-
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
+    fun build(context: Context, displayId: Int, lanUrl: String): Handles {
+        var tapCount = 0
 
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -454,7 +579,6 @@ class SecondaryDesktopPresentation(
             setPadding(48, 36, 48, 36)
         }
 
-        // Top Bar
         val topBar = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -469,39 +593,51 @@ class SecondaryDesktopPresentation(
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         titleCol.addView(TextView(context).apply {
-            text = "UltimateDisplay · Zweitbildschirm (Display #\${targetDisplay.displayId})"
+            text = "UltimateDisplay · Zweitbildschirm (Display #$displayId)"
             textSize = 22f
             setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
             setTextColor(Color.WHITE)
         })
         titleCol.addView(TextView(context).apply {
-            text = "LAN Browser: $lanUrl  ·  ${cfg.width}×${cfg.height} @ ${cfg.fps} Hz (${cfg.codec.toUpperCase()})"
+            text = "Browser: $lanUrl  ·  ${cfg.width}×${cfg.height}"
             textSize = 13f
             setTextColor(Color.parseColor("#94A3B8"))
         })
 
+        val rightCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+        }
         val clock = TextView(context).apply {
+            text = "00:00:00"
             textSize = 24f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#60A5FA"))
         }
-        clockView = clock
+        val pulse = TextView(context).apply {
+            text = "Live · Takt #0"
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE, Typeface.NORMAL)
+            setTextColor(Color.parseColor("#34D399"))
+        }
+        rightCol.addView(clock)
+        rightCol.addView(pulse)
 
         topBar.addView(titleCol)
-        topBar.addView(clock)
+        topBar.addView(rightCol)
         root.addView(topBar)
 
-        // Touch-Test Button
         val testBtn = Button(context).apply {
             text = "Touch-Rückkanal testen (0 Tipps)"
+            isAllCaps = false
             setTextColor(Color.WHITE)
-            background = roundedBg("#2563EB", 16f)
+            background = roundedBg("#2563EB", 14f)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = 24
-                bottomMargin = 24
+                topMargin = 22
+                bottomMargin = 22
             }
             setPadding(32, 18, 32, 18)
             setOnClickListener {
@@ -511,15 +647,13 @@ class SecondaryDesktopPresentation(
         }
         root.addView(testBtn)
 
-        // App-Starter Überschrift
         root.addView(TextView(context).apply {
-            text = "Apps direkt auf diesem Zweitbildschirm öffnen:"
+            text = "Apps auf diesem Zweitbildschirm öffnen:"
             textSize = 15f
             setTextColor(Color.parseColor("#CBD5E1"))
-            setPadding(0, 8, 0, 16)
+            setPadding(0, 6, 0, 14)
         })
 
-        // Scrollbare App-Liste
         val scroll = ScrollView(context).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -532,14 +666,14 @@ class SecondaryDesktopPresentation(
             useDefaultMargins = true
         }
 
-        val pm = hostContext.packageManager
+        val pm = context.packageManager
         val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
             addCategory(Intent.CATEGORY_LAUNCHER)
         }
         val apps = pm.queryIntentActivities(mainIntent, 0)
-            .filter { it.activityInfo.packageName != hostContext.packageName }
+            .filter { it.activityInfo.packageName != context.packageName }
             .sortedBy { it.loadLabel(pm).toString().lowercase(Locale.GERMANY) }
-            .take(24)
+            .take(28)
 
         for (info in apps) {
             val label = info.loadLabel(pm).toString()
@@ -549,15 +683,15 @@ class SecondaryDesktopPresentation(
                 isAllCaps = false
                 textSize = 13f
                 setTextColor(Color.parseColor("#F8FAFC"))
-                background = roundedBg("#1E293B", 14f)
-                setPadding(24, 24, 24, 24)
+                background = roundedBg("#1E293B", 12f)
+                setPadding(20, 22, 20, 22)
                 layoutParams = GridLayout.LayoutParams().apply {
                     width = 0
                     columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
-                    setMargins(10, 10, 10, 10)
+                    setMargins(8, 8, 8, 8)
                 }
                 setOnClickListener {
-                    launchAppOnSecondaryDisplay(pkgName)
+                    launchAppOnDisplay(context, pkgName, displayId)
                 }
             }
             grid.addView(btn)
@@ -565,22 +699,21 @@ class SecondaryDesktopPresentation(
 
         scroll.addView(grid)
         root.addView(scroll)
-        setContentView(root)
-        uiHandler.post(clockTicker)
+        return Handles(root, clock, pulse)
     }
 
-    private fun launchAppOnSecondaryDisplay(packageName: String) {
-        val launchIntent = hostContext.packageManager.getLaunchIntentForPackage(packageName) ?: return
+    private fun launchAppOnDisplay(context: Context, packageName: String, displayId: Int) {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return
         launchIntent.addFlags(
             Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or
                 Intent.FLAG_ACTIVITY_MULTIPLE_TASK
         )
-        val options = ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplay.displayId)
+        val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
         try {
-            hostContext.startActivity(launchIntent, options.toBundle())
+            context.startActivity(launchIntent, options.toBundle())
         } catch (_: Throwable) {
-            // Manche Apps verbieten Sekundärdisplays
+            // App unterstützt kein externes Display
         }
     }
 
@@ -590,10 +723,90 @@ class SecondaryDesktopPresentation(
             cornerRadius = radius
         }
     }
+}
+
+/**
+ * Offizieller Android-Presentation-Renderer, gebunden an den Activity-Context von MainActivity.
+ * Zeichnet auf Android 12–16 garantiert direkt auf das VirtualDisplay ohne Overlay-Rechte
+ * und ohne das Hauptdisplay des Smartphones zu überdecken.
+ */
+class SecondaryDesktopPresentation(
+    activityContext: Context,
+    display: Display,
+    private val lanUrl: String,
+) : Presentation(activityContext, display) {
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var handles: SecondaryDesktopUi.Handles? = null
+    private var tick = 0
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            val h = handles ?: return
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.GERMANY)
+            h.clockView.text = fmt.format(Date())
+            tick++
+            h.pulseView.text = "Live · Takt #$tick"
+            uiHandler.postDelayed(this, 100L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val built = SecondaryDesktopUi.build(context, display.displayId, lanUrl)
+        handles = built
+        setContentView(built.root)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        uiHandler.post(ticker)
+    }
 
     override fun onStop() {
-        uiHandler.removeCallbacks(clockTicker)
+        uiHandler.removeCallbacks(ticker)
         super.onStop()
+    }
+}
+
+/**
+ * Optionale eigenständige Desktop-Activity für Display #2 (wenn Entwickleroption
+ * „Aktivitäten auf sekundärem Display erlauben“ aktiv ist).
+ */
+class SecondaryDesktopActivity : ComponentActivity() {
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var handles: SecondaryDesktopUi.Handles? = null
+    private var tick = 0
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            val h = handles ?: return
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.GERMANY)
+            h.clockView.text = fmt.format(Date())
+            tick++
+            h.pulseView.text = "Live · Takt #$tick"
+            uiHandler.postDelayed(this, 100L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val lanUrl = intent.getStringExtra("lan_url") ?: "http://\${HostStreamService.findLanIpAddress()}:${cfg.wsPort}"
+        val targetDisplayId = display?.displayId ?: intent.getIntExtra("display_id", HostStreamService.activeDisplayId)
+        val built = SecondaryDesktopUi.build(this, targetDisplayId, lanUrl)
+        handles = built
+        setContentView(built.root)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        uiHandler.post(ticker)
+    }
+
+    override fun onPause() {
+        uiHandler.removeCallbacks(ticker)
+        super.onPause()
     }
 }
 `,
@@ -603,7 +816,7 @@ class SecondaryDesktopPresentation(
       name: 'TouchInjector.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Volle Tap-, Scroll- & Zieh-Injection auf Display #2 via AccessibilityService (ohne Root/ADB) + InputManager.',
+      summary: 'Volle Tap-, Scroll- & Zieh-Injection auf Display #2 via AccessibilityService (ohne Root/ADB).',
       content: `package ${pkg}
 
 import android.accessibilityservice.AccessibilityService
@@ -611,11 +824,6 @@ import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.os.SystemClock
 
-/**
- * Übersetzt die 28-Byte Rust-Touch-Pakete vom Browser oder Tablet in echte
- * Tipps, Zieh- und Scroll-Gesten gezielt auf dem zweiten Bildschirm (displayId).
- * Funktioniert ohne Root und ohne ADB, sobald der Bedienungshilfen-Dienst aktiv ist.
- */
 class TouchInjector(
     private val displayWidth: Int,
     private val displayHeight: Int,
@@ -623,8 +831,6 @@ class TouchInjector(
 ) {
     private var activePath: Path? = null
     private var downTimeMs: Long = 0L
-    private var startX: Float = 0f
-    private var startY: Float = 0f
 
     fun handleRemoteTouch(
         action: Int,
@@ -644,14 +850,12 @@ class TouchInjector(
         when (action) {
             0 -> { // DOWN
                 downTimeMs = now
-                startX = px
-                startY = py
                 activePath = Path().apply { moveTo(px, py) }
             }
             1 -> { // MOVE
                 activePath?.lineTo(px, py)
             }
-            2 -> { // UP -> komplette Tap- oder Swipe-Geste auf Display #2 ausführen
+            2 -> { // UP
                 val path = activePath ?: Path().apply { moveTo(px, py) }
                 path.lineTo(px, py)
                 val durationMs = (now - downTimeMs).coerceIn(25L, 900L)
@@ -706,9 +910,10 @@ class SecondaryTouchAccessibilityService : AccessibilityService() {
       name: 'HostStreamService.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Foreground-Service startet VirtualDisplay, Desktop-Presentation, Rust-Server & Touch-Rückkanal.',
+      summary: 'Startet zuerst den Rust-Hub (damit SPS/PPS nie verloren gehen!), dann VirtualDisplay & Desktop-Activity.',
       content: `package ${pkg}
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -717,9 +922,7 @@ import android.content.Intent
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
-import android.os.Handler
 import android.os.IBinder
-import android.os.Looper
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -727,16 +930,23 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     private var displayEngine: VirtualDisplayEngine? = null
     private var touchInjector: TouchInjector? = null
-    private var presentation: SecondaryDesktopPresentation? = null
-    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
         startForegroundNotification()
 
+        // WICHTIG: Rust-Hub ZUERST starten, damit der allererste SPS/PPS-Header nie verworfen wird!
+        NativeBridge.startHostEngine(
+            nativePort = ${cfg.lanPort},
+            wsPort = ${cfg.wsPort},
+            deviceName = Build.MODEL ?: "Pixel-9a",
+            callback = this
+        )
+
         val engine = VirtualDisplayEngine(this)
         val displayId = engine.start()
         displayEngine = engine
+        activeEngine = engine
         activeDisplayId = displayId
         isRunning = true
 
@@ -744,22 +954,6 @@ class HostStreamService : Service(), RemoteInputCallback {
             displayWidth = ${cfg.width},
             displayHeight = ${cfg.height},
             displayIdProvider = { engine.secondaryDisplayId }
-        )
-
-        val lanUrl = "http://\${findLanIpAddress()}:${cfg.wsPort}"
-        engine.display?.let { secondaryDisplay ->
-            mainHandler.post {
-                presentation = SecondaryDesktopPresentation(this, secondaryDisplay, lanUrl).apply {
-                    show()
-                }
-            }
-        }
-
-        NativeBridge.startHostEngine(
-            nativePort = ${cfg.lanPort},
-            wsPort = ${cfg.wsPort},
-            deviceName = Build.MODEL ?: "Pixel-9a",
-            callback = this
         )
 
         attachUsbAccessoryIfPresent()
@@ -798,13 +992,14 @@ class HostStreamService : Service(), RemoteInputCallback {
         displayEngine?.requestSyncFrame()
     }
 
+    override fun onSetJpegMode(enabled: Boolean) {
+        displayEngine?.setJpegMode(enabled)
+    }
+
     override fun onDestroy() {
         isRunning = false
         activeDisplayId = -1
-        mainHandler.post {
-            presentation?.dismiss()
-            presentation = null
-        }
+        activeEngine = null
         displayEngine?.stop()
         super.onDestroy()
     }
@@ -832,6 +1027,9 @@ class HostStreamService : Service(), RemoteInputCallback {
         @Volatile
         var activeDisplayId: Int = -1
 
+        @Volatile
+        var activeEngine: VirtualDisplayEngine? = null
+
         fun findLanIpAddress(): String {
             return try {
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "192.168.x.x"
@@ -857,9 +1055,10 @@ class HostStreamService : Service(), RemoteInputCallback {
       name: 'MainActivity.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Plug-and-Play Oberfläche für das Pixel 9a mit Live-Browser-URL und 1-Klick Touch-Freigabe.',
+      summary: 'Pixel 9a Oberfläche mit Live-Frame-Zähler, Vordergrund-Launch für Display #2 und Touch-Freigabe.',
       content: `package ${pkg}
 
+import android.app.ActivityOptions
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
@@ -870,15 +1069,42 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
+    private var activePresentation: SecondaryDesktopPresentation? = null
+    private var presentedDisplayId: Int = -1
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         setContent {
             var running by remember { mutableStateOf(HostStreamService.isRunning) }
+            var displayId by remember { mutableStateOf(HostStreamService.activeDisplayId) }
+            var sentFrames by remember { mutableStateOf(0L) }
+            var isJpegMode by remember { mutableStateOf(false) }
             var touchEnabled by remember { mutableStateOf(SecondaryTouchAccessibilityService.isEnabled) }
             val localIp = remember { HostStreamService.findLanIpAddress() }
+
+            LaunchedEffect(Unit) {
+                while (true) {
+                    running = HostStreamService.isRunning
+                    displayId = HostStreamService.activeDisplayId
+                    val engine = HostStreamService.activeEngine
+                    sentFrames = engine?.sentFrames?.get() ?: 0L
+                    isJpegMode = engine?.isJpegMode ?: false
+                    touchEnabled = SecondaryTouchAccessibilityService.isEnabled
+
+                    // Garantiert sofortiges Bild auf Display #2 via Activity-Presentation
+                    val secDisplay = engine?.display
+                    if (running && secDisplay != null && presentedDisplayId != secDisplay.displayId) {
+                        showPresentationOnDisplay(secDisplay, "http://$localIp:${cfg.wsPort}")
+                    } else if (!running && activePresentation != null) {
+                        dismissPresentation()
+                    }
+                    delay(400L)
+                }
+            }
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -886,15 +1112,11 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(24.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         Text(
                             text = "UltimateDisplay Host",
                             style = MaterialTheme.typography.headlineMedium
-                        )
-                        Text(
-                            text = "Profil: ${cfg.width}×${cfg.height} @ ${cfg.fps} Hz (${cfg.codec.toUpperCase()})",
-                            style = MaterialTheme.typography.bodyMedium
                         )
 
                         Card(modifier = Modifier.fillMaxWidth()) {
@@ -914,6 +1136,13 @@ class MainActivity : ComponentActivity() {
                                     text = "Tablet-App (LAN): $localIp:${cfg.lanPort}",
                                     style = MaterialTheme.typography.bodySmall
                                 )
+                                if (running) {
+                                    Text(
+                                        text = "Display #$displayId · $sentFrames Frames gesendet · Modus: " +
+                                            if (isJpegMode) "HTTP-Browser (JPEG)" else "Hardware ${cfg.codec.toUpperCase()}",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
                             }
                         }
 
@@ -921,9 +1150,11 @@ class MainActivity : ComponentActivity() {
                             onClick = {
                                 val intent = Intent(this@MainActivity, HostStreamService::class.java)
                                 if (!running) {
+                                    dismissPresentation()
                                     startForegroundService(intent)
                                     running = true
                                 } else {
+                                    dismissPresentation()
                                     stopService(intent)
                                     running = false
                                 }
@@ -933,10 +1164,23 @@ class MainActivity : ComponentActivity() {
                             Text(if (running) "Zweitbildschirm stoppen" else "Zweitbildschirm starten")
                         }
 
+                        if (running && displayId > 0) {
+                            OutlinedButton(
+                                onClick = {
+                                    val secDisplay = HostStreamService.activeEngine?.display
+                                    if (secDisplay != null) {
+                                        showPresentationOnDisplay(secDisplay, "http://$localIp:${cfg.wsPort}")
+                                    }
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Zweitbildschirm neu zeichnen (Display #$displayId)")
+                            }
+                        }
+
                         OutlinedButton(
                             onClick = {
                                 startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
-                                touchEnabled = SecondaryTouchAccessibilityService.isEnabled
                             },
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -951,6 +1195,49 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    private fun showPresentationOnDisplay(display: android.view.Display, lanUrl: String) {
+        dismissPresentation()
+        try {
+            val pres = SecondaryDesktopPresentation(this, display, lanUrl)
+            pres.show()
+            activePresentation = pres
+            presentedDisplayId = display.displayId
+        } catch (_: Throwable) {
+            // Fallback auf eigenständige Activity
+            openDesktopActivity(display.displayId, lanUrl)
+        }
+    }
+
+    private fun dismissPresentation() {
+        try {
+            activePresentation?.dismiss()
+        } catch (_: Throwable) {
+            // ignore
+        } finally {
+            activePresentation = null
+            presentedDisplayId = -1
+        }
+    }
+
+    private fun openDesktopActivity(displayId: Int, lanUrl: String) {
+        val intent = Intent(this, SecondaryDesktopActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK)
+            putExtra("lan_url", lanUrl)
+            putExtra("display_id", displayId)
+        }
+        try {
+            val opts = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
+            startActivity(intent, opts.toBundle())
+        } catch (_: Throwable) {
+            // ignore
+        }
+    }
+
+    override fun onDestroy() {
+        dismissPresentation()
+        super.onDestroy()
     }
 }
 `,

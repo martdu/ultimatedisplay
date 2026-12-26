@@ -7,12 +7,12 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #090d14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; flex-wrap: wrap; }
     .meta { display: flex; align-items: center; gap: 10px; min-width: 0; }
     .controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
     button { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
     button:hover { background: #2563eb; border-color: #2563eb; }
-    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; background: #05080f; }
+    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; background: #05080f; overflow: hidden; }
     canvas { max-width: 100%; max-height: 100%; background: #000; touch-action: none; cursor: crosshair; }
   </style>
 </head>
@@ -21,10 +21,11 @@
     <div class="meta">
       <strong>UltimateDisplay</strong>
       <span id="status">Verbinde…</span>
+      <span id="mode" style="color:#60a5fa;font-family:monospace;"></span>
       <span id="fps" style="color:#94a3b8;font-family:monospace;">0 FPS</span>
     </div>
     <div class="controls">
-      <button onclick="requestKeyframe()">Bild neu laden</button>
+      <button onclick="requestMode(2)">HTTP-Stream</button>
       <button onclick="sendNav(1)">Zurück</button>
       <button onclick="sendNav(2)">Home</button>
       <button onclick="sendNav(3)">Übersicht</button>
@@ -39,14 +40,18 @@
     const canvas = document.getElementById('screen');
     const ctx = canvas.getContext('2d');
     const statusEl = document.getElementById('status');
+    const modeEl = document.getElementById('mode');
     const fpsEl = document.getElementById('fps');
     const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/stream';
 
     let ws;
-    let decoder;
+    let decoder = null;
     let seq = 1;
     let waitingForKey = true;
     let frameCount = 0;
+    let totalRendered = 0;
+    let useJpegFallback = !('VideoDecoder' in window);
+    let decodingJpeg = false;
 
     setInterval(() => {
       fpsEl.textContent = frameCount + ' FPS';
@@ -54,13 +59,13 @@
     }, 1000);
 
     async function initDecoder() {
-      if (!('VideoDecoder' in window)) {
-        statusEl.textContent = 'WebCodecs nicht verfügbar — bitte Chrome, Edge oder Safari 16.4+ verwenden.';
+      if (useJpegFallback) {
+        modeEl.textContent = 'HTTP-JPEG';
         return;
       }
 
       const candidates = ['avc1.640028', 'avc1.4D4028', 'avc1.42E028'];
-      let chosenCodec = candidates[0];
+      let chosenCodec = null;
       for (const c of candidates) {
         try {
           const support = await VideoDecoder.isConfigSupported({
@@ -75,6 +80,13 @@
         } catch (_) {}
       }
 
+      if (!chosenCodec) {
+        useJpegFallback = true;
+        modeEl.textContent = 'HTTP-JPEG';
+        return;
+      }
+
+      modeEl.textContent = 'WebCodecs';
       decoder = new VideoDecoder({
         output: (frame) => {
           if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
@@ -84,10 +96,12 @@
           ctx.drawImage(frame, 0, 0);
           frame.close();
           frameCount++;
+          totalRendered++;
         },
         error: () => {
-          waitingForKey = true;
-          requestKeyframe();
+          useJpegFallback = true;
+          modeEl.textContent = 'HTTP-JPEG';
+          requestMode(2);
         }
       });
 
@@ -98,15 +112,56 @@
       });
     }
 
-    function requestKeyframe() {
+    // modeCode: 1 = Hardware H.264/HEVC (WebCodecs), 2 = Universeller HTTP-JPEG-Stream
+    function requestMode(modeCode) {
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      const buf = new ArrayBuffer(16);
+      if (modeCode === 2) {
+        useJpegFallback = true;
+        modeEl.textContent = 'HTTP-JPEG';
+      }
+      const buf = new ArrayBuffer(17);
       const v = new DataView(buf);
       v.setUint8(0, 0x44); v.setUint8(1, 0x42); v.setUint8(2, 0x01); v.setUint8(3, 0x11);
       v.setUint32(4, seq++, false);
       v.setUint32(8, 0, false);
-      v.setUint32(12, 0, false);
+      v.setUint32(12, 1, false);
+      v.setUint8(16, modeCode);
       ws.send(buf);
+    }
+
+    function renderJpegBytes(jpegBytes) {
+      if (decodingJpeg) return;
+      decodingJpeg = true;
+      const blob = new Blob([jpegBytes], { type: 'image/jpeg' });
+      if ('createImageBitmap' in window) {
+        createImageBitmap(blob).then((bmp) => {
+          if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+            canvas.width = bmp.width;
+            canvas.height = bmp.height;
+          }
+          ctx.drawImage(bmp, 0, 0);
+          bmp.close();
+          frameCount++;
+          totalRendered++;
+          decodingJpeg = false;
+        }).catch(() => { decodingJpeg = false; });
+      } else {
+        const url = URL.createObjectURL(blob);
+        const img = new Image();
+        img.onload = () => {
+          if (canvas.width !== img.naturalWidth || canvas.height !== img.naturalHeight) {
+            canvas.width = img.naturalWidth;
+            canvas.height = img.naturalHeight;
+          }
+          ctx.drawImage(img, 0, 0);
+          URL.revokeObjectURL(url);
+          frameCount++;
+          totalRendered++;
+          decodingJpeg = false;
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); decodingJpeg = false; };
+        img.src = url;
+      }
     }
 
     function connect() {
@@ -115,7 +170,13 @@
       ws.binaryType = 'arraybuffer';
       ws.onopen = () => {
         statusEl.textContent = 'Verbunden (' + location.host + ')';
-        requestKeyframe();
+        requestMode(useJpegFallback ? 2 : 1);
+        // Falls WebCodecs nach 2 Sekunden noch kein Frame gerendert hat -> automatisch auf HTTP-JPEG umschalten
+        setTimeout(() => {
+          if (totalRendered === 0 && !useJpegFallback) {
+            requestMode(2);
+          }
+        }, 2000);
       };
       ws.onclose = () => {
         statusEl.textContent = 'Getrennt — verbinde neu…';
@@ -123,11 +184,20 @@
       };
       ws.onmessage = (ev) => {
         const view = new DataView(ev.data);
-        if (view.byteLength < 20 || view.getUint8(0) !== 0x44 || view.getUint8(1) !== 0x42) return;
+        if (view.byteLength < 16 || view.getUint8(0) !== 0x44 || view.getUint8(1) !== 0x42) return;
         const type = view.getUint8(3);
-        if (type === 0x10 && decoder && decoder.state === 'configured') {
+        const payloadLen = view.getUint32(12, false);
+
+        // 0x12: Universeller HTTP-JPEG-Frame (funktioniert in JEDEM Browser über http://)
+        if (type === 0x12 && payloadLen > 0) {
+          const jpg = new Uint8Array(ev.data, 16, payloadLen);
+          renderJpegBytes(jpg);
+          return;
+        }
+
+        // 0x10: Hardware H.264/HEVC für WebCodecs
+        if (type === 0x10 && !useJpegFallback && decoder && decoder.state === 'configured' && payloadLen > 4) {
           const ptsUs = view.getUint32(8, false);
-          const payloadLen = view.getUint32(12, false);
           const flags = view.getUint8(16);
           const isKey = (flags & 0x01) !== 0;
           const isCsdOnly = (flags & 0x02) !== 0;
@@ -144,8 +214,7 @@
               data: nal
             }));
           } catch (_) {
-            waitingForKey = true;
-            requestKeyframe();
+            requestMode(2);
           }
         }
       };

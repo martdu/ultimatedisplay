@@ -14,6 +14,7 @@ interface RemoteInputCallback {
 
     fun onRemoteNav(navCommand: Int)
     fun onRequestKeyframe()
+    fun onSetJpegMode(enabled: Boolean)
 }
 
 object NativeBridge {
@@ -38,5 +39,10 @@ object NativeBridge {
         isKeyframe: Boolean,
         isCsd: Boolean,
         codecId: Int
+    )
+
+    external fun pushJpegFrame(
+        jpegBytes: ByteArray,
+        ptsUs: Long
     )
 }
