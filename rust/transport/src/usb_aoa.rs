@@ -4,8 +4,6 @@ use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEAD
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
 
-/// Direktes USB-C Bulk-Streaming über den von Android UsbManager übergebenen
-/// ParcelFileDescriptor (detachFd()). Keine JNI-Array-Kopien pro Frame.
 pub struct UsbAoaLink {
     fd: RawFd,
 }
@@ -15,35 +13,41 @@ impl UsbAoaLink {
         Self { fd }
     }
 
-    /// Startet zwei dedizierte OS-Threads für blockfreies Full-Duplex USB-Bulk-I/O:
-    /// - TX-Thread: Schreibt Video-Pakete mit 64KB-Chunks direkt auf den USB-C Endpoint.
-    /// - RX-Thread: Liest 28-Byte Touch-Pakete mit minimaler Latenz (< 0.5 ms).
     pub fn spawn_host_loops(self, hub: StreamHub) {
         let fd_tx = self.fd;
         let fd_rx = self.fd;
         let mut video_rx = hub.video_tx.subscribe();
         let input_tx = hub.input_tx.clone();
+        let hub_tx = hub.clone();
 
-        // Video-Downlink (Smartphone -> Tablet über USB-C)
         std::thread::Builder::new()
             .name("db-usb-tx".into())
-            .spawn(move || loop {
-                match video_rx.blocking_recv() {
-                    Ok(frame) => {
-                        if write_all_fd(fd_tx, &frame).is_err() {
-                            break;
+            .spawn(move || {
+                // Direkt beim Verbinden CSD + Keyframe schicken
+                if let Some(csd) = hub_tx.get_framed_csd() {
+                    let _ = write_all_fd(fd_tx, &csd);
+                }
+                if let Some(kf) = hub_tx.get_last_keyframe() {
+                    let _ = write_all_fd(fd_tx, &kf);
+                }
+                let _ = input_tx.send(InputCommand::RequestKeyframe);
+
+                loop {
+                    match video_rx.blocking_recv() {
+                        Ok(frame) => {
+                            if write_all_fd(fd_tx, &frame).is_err() {
+                                break;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = input_tx.send(InputCommand::RequestKeyframe);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Frame übersprungen -> Keyframe anfordern, niemals Latenz stauen
-                        let _ = input_tx.send(InputCommand::RequestKeyframe);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             })
             .expect("spawn usb tx thread");
 
-        // Touch-Uplink (Tablet -> Smartphone über USB-C)
         std::thread::Builder::new()
             .name("db-usb-rx".into())
             .spawn(move || {

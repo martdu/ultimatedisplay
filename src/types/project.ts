@@ -109,15 +109,15 @@ export const DEVICE_PRESETS: DevicePreset[] = [
 
 export const DEFAULT_CONFIG: ProjectConfig = {
   appPackageBase: 'dev.displaybridge',
-  width: 2400,
-  height: 1714,
-  dpi: 280,
-  fps: 120,
-  bitrateMbps: 24,
-  codec: 'hevc',
+  width: 1920,
+  height: 1200,
+  dpi: 240,
+  fps: 60,
+  bitrateMbps: 16,
+  codec: 'h264',
   lanPort: 8764,
   wsPort: 8765,
   transport: 'auto',
-  touchMode: 'shizuku_input',
+  touchMode: 'accessibility',
   enableWebClient: true,
 };

@@ -75,12 +75,12 @@ pub struct DisplayConfig {
 impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
-            width: 2400,
-            height: 1714,
-            dpi: 280,
-            fps: 120,
-            bitrate_bps: 24000000,
-            codec: VideoCodec::Hevc,
+            width: 1920,
+            height: 1200,
+            dpi: 240,
+            fps: 60,
+            bitrate_bps: 16000000,
+            codec: VideoCodec::H264,
             low_latency: true,
         }
     }
@@ -103,18 +103,14 @@ pub enum ToolType {
     Mouse = 3,
 }
 
-/// 12-Byte Payload (gesamt 28 Byte inkl. Header) — passt in ein einzelnes USB-Bulk-Mikropaket.
 #[derive(Debug, Clone, Copy)]
 pub struct TouchPacket {
     pub action: TouchAction,
     pub pointer_id: u8,
     pub tool_type: ToolType,
     pub pointer_count: u8,
-    /// Normalisierte X-Koordinate (0..=65535)
     pub norm_x: u16,
-    /// Normalisierte Y-Koordinate (0..=65535)
     pub norm_y: u16,
-    /// Normalisierter Druck (0..=65535) für Finger & OnePlus Stylus
     pub pressure: u16,
     pub tilt: u16,
 }
@@ -167,18 +163,20 @@ impl FrameHeader {
     }
 }
 
-/// Verpackt eine Hardware-Encoder-Access-Unit (Annex-B H.264/HEVC) mit minimalem Overhead.
-pub fn encode_video_frame(
+/// Verpackt eine Hardware-Encoder-Access-Unit (optional mit vorangestellten SPS/PPS-Headern).
+pub fn encode_video_frame_with_prefix(
     seq: u32,
     pts_us: u32,
     is_keyframe: bool,
     is_csd: bool,
     codec: VideoCodec,
+    csd_prefix: Option<&[u8]>,
     nal_bytes: &[u8],
     out: &mut BytesMut,
 ) {
     out.clear();
-    let payload_len = (4 + nal_bytes.len()) as u32;
+    let prefix_len = csd_prefix.map_or(0, |p| p.len());
+    let payload_len = (4 + prefix_len + nal_bytes.len()) as u32;
     out.reserve(HEADER_LEN + payload_len as usize);
 
     let header = FrameHeader {
@@ -194,12 +192,62 @@ pub fn encode_video_frame(
         flags |= 0x01;
     }
     if is_csd {
-        flags |= 0x02; // Codec Specific Data (SPS/PPS/VPS)
+        flags |= 0x02;
     }
     out.put_u8(flags);
     out.put_u8(codec as u8);
-    out.put_u16(0); // reserved
+    out.put_u16(0);
+    if let Some(prefix) = csd_prefix {
+        out.put_slice(prefix);
+    }
     out.put_slice(nal_bytes);
+}
+
+pub fn encode_touch_packet(seq: u32, pts_us: u32, t: TouchPacket) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 12);
+    FrameHeader {
+        packet_type: PacketType::TouchEvent,
+        seq,
+        pts_us,
+        payload_len: 12,
+    }
+    .encode_into(&mut out);
+    out.put_u8(t.action as u8);
+    out.put_u8(t.pointer_id);
+    out.put_u8(t.tool_type as u8);
+    out.put_u8(t.pointer_count);
+    out.put_u16(t.norm_x);
+    out.put_u16(t.norm_y);
+    out.put_u16(t.pressure);
+    out.put_u16(t.tilt);
+    out.to_vec()
+}
+
+pub fn encode_nav_packet(seq: u32, pts_us: u32, nav_cmd: u8) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 4);
+    FrameHeader {
+        packet_type: PacketType::NavAction,
+        seq,
+        pts_us,
+        payload_len: 4,
+    }
+    .encode_into(&mut out);
+    out.put_u8(nav_cmd);
+    out.put_u8(0);
+    out.put_u16(0);
+    out.to_vec()
+}
+
+pub fn encode_keyframe_request(seq: u32) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN);
+    FrameHeader {
+        packet_type: PacketType::KeyframeRequest,
+        seq,
+        pts_us: 0,
+        payload_len: 0,
+    }
+    .encode_into(&mut out);
+    out.to_vec()
 }
 
 pub fn decode_touch_payload(mut payload: Bytes) -> Result<TouchPacket, ProtocolError> {

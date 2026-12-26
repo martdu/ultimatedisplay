@@ -9,22 +9,16 @@ import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.view.Display
 import android.view.Surface
 
-/**
- * Kernkomponente auf dem Pixel 9a:
- * 1. Konfiguriert den Tensor-G4 Hardware-Video-Encoder (HEVC/H.264/AV1) im Low-Latency-Modus.
- * 2. Bindet das Encoder-Input-Surface direkt an ein Android VirtualDisplay (zweiter Bildschirm).
- *    -> Kein GPU-Readback, kein CPU-Copy, volle 60–144 FPS Hardware-Pipeline.
- * 3. Schiebt fertige NALUs per DirectByteBuffer Zero-Copy an den Rust-Transport.
- */
 class VirtualDisplayEngine(
     private val context: Context,
-    private val width: Int = 2400,
-    private val height: Int = 1714,
-    private val dpi: Int = 280,
-    private val fps: Int = 120,
-    private val bitrateBps: Int = 24000000,
+    private val width: Int = 1920,
+    private val height: Int = 1200,
+    private val dpi: Int = 240,
+    private val fps: Int = 60,
+    private val bitrateBps: Int = 16000000,
 ) {
     private var codec: MediaCodec? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -32,22 +26,24 @@ class VirtualDisplayEngine(
     private val encoderThread = HandlerThread("db-hw-encoder").apply { start() }
     private val encoderHandler = Handler(encoderThread.looper)
 
+    val display: Display?
+        get() = virtualDisplay?.display
+
     val secondaryDisplayId: Int
         get() = virtualDisplay?.display?.displayId ?: -1
 
     fun start(): Int {
-        val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
+        val mime = MediaFormat.MIMETYPE_VIDEO_AVC
         val format = MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            // Kritisch für interaktives Touch-Feedback unter 15 ms:
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime Priority
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000) // 100 ms
+            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
         }
 
         val hwCodec = MediaCodec.createEncoderByType(mime)
@@ -71,17 +67,14 @@ class VirtualDisplayEngine(
                             ptsUs = info.presentationTimeUs,
                             isKeyframe = isKey,
                             isCsd = isCsd,
-                            codecId = 2
+                            codecId = 1
                         )
                     }
                 }
                 mc.releaseOutputBuffer(index, false)
             }
 
-            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                // Bei Hardware-Reset Keyframe neu triggern
-            }
-
+            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) = Unit
             override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) = Unit
         }, encoderHandler)
 
@@ -90,7 +83,6 @@ class VirtualDisplayEngine(
         hwCodec.start()
 
         val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        // Flags aktivieren echten, bedienbaren Zweitbildschirm (Desktop/Secondary Display)
         val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
@@ -112,17 +104,26 @@ class VirtualDisplayEngine(
         val params = Bundle().apply {
             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
         }
-        codec?.setParameters(params)
+        try {
+            codec?.setParameters(params)
+        } catch (_: Throwable) {
+            // ignore if codec stopped
+        }
     }
 
     fun stop() {
-        virtualDisplay?.release()
-        virtualDisplay = null
-        codec?.stop()
-        codec?.release()
-        codec = null
-        inputSurface?.release()
-        inputSurface = null
-        encoderThread.quitSafely()
+        try {
+            virtualDisplay?.release()
+            codec?.stop()
+            codec?.release()
+            inputSurface?.release()
+        } catch (_: Throwable) {
+            // ignore cleanup errors
+        } finally {
+            virtualDisplay = null
+            codec = null
+            inputSurface = null
+            encoderThread.quitSafely()
+        }
     }
 }

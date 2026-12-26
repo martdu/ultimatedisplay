@@ -8,12 +8,18 @@ import android.content.Intent
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 class HostStreamService : Service(), RemoteInputCallback {
 
     private var displayEngine: VirtualDisplayEngine? = null
     private var touchInjector: TouchInjector? = null
+    private var presentation: SecondaryDesktopPresentation? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
@@ -22,14 +28,24 @@ class HostStreamService : Service(), RemoteInputCallback {
         val engine = VirtualDisplayEngine(this)
         val displayId = engine.start()
         displayEngine = engine
+        activeDisplayId = displayId
+        isRunning = true
 
         touchInjector = TouchInjector(
-            displayWidth = 2400,
-            displayHeight = 1714,
+            displayWidth = 1920,
+            displayHeight = 1200,
             displayIdProvider = { engine.secondaryDisplayId }
         )
 
-        // Startet Rust LAN-Server (Native Port 8764 + Browser HTTP/WS Port 8765)
+        val lanUrl = "http://${findLanIpAddress()}:8765"
+        engine.display?.let { secondaryDisplay ->
+            mainHandler.post {
+                presentation = SecondaryDesktopPresentation(this, secondaryDisplay, lanUrl).apply {
+                    show()
+                }
+            }
+        }
+
         NativeBridge.startHostEngine(
             nativePort = 8764,
             wsPort = 8765,
@@ -37,7 +53,6 @@ class HostStreamService : Service(), RemoteInputCallback {
             callback = this
         )
 
-        // Falls bereits per USB-C AOA mit OnePlus Pad 3 verbunden, FD direkt an Rust übergeben
         attachUsbAccessoryIfPresent()
     }
 
@@ -46,7 +61,6 @@ class HostStreamService : Service(), RemoteInputCallback {
         val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: return
         if (usbManager.hasPermission(accessory)) {
             val pfd = usbManager.openAccessory(accessory) ?: return
-            // detachFd() übergibt den Besitz des File-Descriptors direkt an Rust (Zero-Copy I/O)
             NativeBridge.attachUsbFd(pfd.detachFd())
         }
     }
@@ -76,6 +90,12 @@ class HostStreamService : Service(), RemoteInputCallback {
     }
 
     override fun onDestroy() {
+        isRunning = false
+        activeDisplayId = -1
+        mainHandler.post {
+            presentation?.dismiss()
+            presentation = null
+        }
         displayEngine?.stop()
         super.onDestroy()
     }
@@ -90,9 +110,34 @@ class HostStreamService : Service(), RemoteInputCallback {
         )
         val notif = Notification.Builder(this, channelId)
             .setContentTitle("DisplayBridge aktiv")
-            .setContentText("Zweitbildschirm (2400×1714 @ 120 Hz) über USB-C & LAN:8765")
+            .setContentText("Browser: http://${findLanIpAddress()}:8765")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
         startForeground(101, notif)
+    }
+
+    companion object {
+        @Volatile
+        var isRunning: Boolean = false
+
+        @Volatile
+        var activeDisplayId: Int = -1
+
+        fun findLanIpAddress(): String {
+            return try {
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "192.168.x.x"
+                for (iface in interfaces.toList()) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    for (addr in iface.inetAddresses.toList()) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            return addr.hostAddress ?: continue
+                        }
+                    }
+                }
+                "192.168.x.x"
+            } catch (_: Throwable) {
+                "192.168.x.x"
+            }
+        }
     }
 }

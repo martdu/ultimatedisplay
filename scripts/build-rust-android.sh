@@ -1,11 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo ">> Baue DisplayBridge Rust Core (aarch64-linux-android, Release + LTO)..."
-
-# Voraussetzungen einmalig installieren:
-#   rustup target add aarch64-linux-android
-#   cargo install cargo-ndk
+echo ">> Baue DisplayBridge Rust Core (aarch64-linux-android, Release)..."
 
 cargo ndk \
   --target aarch64-linux-android \

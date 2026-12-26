@@ -7,18 +7,24 @@
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #090d14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-    header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; }
-    .controls { display: flex; gap: 8px; align-items: center; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; }
+    .meta { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
     button { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
     button:hover { background: #2563eb; border-color: #2563eb; }
-    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; }
+    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; background: #05080f; }
     canvas { max-width: 100%; max-height: 100%; background: #000; touch-action: none; cursor: crosshair; }
   </style>
 </head>
 <body>
   <header>
-    <div><strong>DisplayBridge Browser-Receiver</strong> · <span id="status">Verbinde…</span></div>
+    <div class="meta">
+      <strong>DisplayBridge</strong>
+      <span id="status">Verbinde…</span>
+      <span id="fps" style="color:#94a3b8;font-family:monospace;">0 FPS</span>
+    </div>
     <div class="controls">
+      <button onclick="requestKeyframe()">Bild neu laden</button>
       <button onclick="sendNav(1)">Zurück</button>
       <button onclick="sendNav(2)">Home</button>
       <button onclick="sendNav(3)">Übersicht</button>
@@ -26,24 +32,49 @@
     </div>
   </header>
   <main>
-    <canvas id="screen" width="2400" height="1714"></canvas>
+    <canvas id="screen" width="1920" height="1200"></canvas>
   </main>
 
   <script>
     const canvas = document.getElementById('screen');
     const ctx = canvas.getContext('2d');
     const statusEl = document.getElementById('status');
+    const fpsEl = document.getElementById('fps');
     const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/stream';
 
     let ws;
     let decoder;
     let seq = 1;
+    let waitingForKey = true;
+    let frameCount = 0;
 
-    function initDecoder() {
+    setInterval(() => {
+      fpsEl.textContent = frameCount + ' FPS';
+      frameCount = 0;
+    }, 1000);
+
+    async function initDecoder() {
       if (!('VideoDecoder' in window)) {
-        statusEl.textContent = 'WebCodecs wird von diesem Browser nicht unterstützt (Chrome/Edge/Safari 16.4+ nutzen)';
+        statusEl.textContent = 'WebCodecs nicht verfügbar — bitte Chrome, Edge oder Safari 16.4+ verwenden.';
         return;
       }
+
+      const candidates = ['avc1.640028', 'avc1.4D4028', 'avc1.42E028'];
+      let chosenCodec = candidates[0];
+      for (const c of candidates) {
+        try {
+          const support = await VideoDecoder.isConfigSupported({
+            codec: c,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'prefer-hardware'
+          });
+          if (support.supported) {
+            chosenCodec = c;
+            break;
+          }
+        } catch (_) {}
+      }
+
       decoder = new VideoDecoder({
         output: (frame) => {
           if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
@@ -52,21 +83,44 @@
           }
           ctx.drawImage(frame, 0, 0);
           frame.close();
+          frameCount++;
         },
-        error: (err) => console.error('Decoder-Fehler:', err)
+        error: () => {
+          waitingForKey = true;
+          requestKeyframe();
+        }
       });
+
       decoder.configure({
-        codec: 'hev1.1.6.L120.90',
+        codec: chosenCodec,
         optimizeForLatency: true,
         hardwareAcceleration: 'prefer-hardware'
       });
     }
 
+    function requestKeyframe() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const buf = new ArrayBuffer(16);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x44); v.setUint8(1, 0x42); v.setUint8(2, 0x01); v.setUint8(3, 0x11);
+      v.setUint32(4, seq++, false);
+      v.setUint32(8, 0, false);
+      v.setUint32(12, 0, false);
+      ws.send(buf);
+    }
+
     function connect() {
+      waitingForKey = true;
       ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
-      ws.onopen = () => { statusEl.textContent = 'Verbunden (' + location.host + ')'; };
-      ws.onclose = () => { statusEl.textContent = 'Getrennt — verbinde neu…'; setTimeout(connect, 1500); };
+      ws.onopen = () => {
+        statusEl.textContent = 'Verbunden (' + location.host + ')';
+        requestKeyframe();
+      };
+      ws.onclose = () => {
+        statusEl.textContent = 'Getrennt — verbinde neu…';
+        setTimeout(connect, 1500);
+      };
       ws.onmessage = (ev) => {
         const view = new DataView(ev.data);
         if (view.byteLength < 20 || view.getUint8(0) !== 0x44 || view.getUint8(1) !== 0x42) return;
@@ -76,12 +130,23 @@
           const payloadLen = view.getUint32(12, false);
           const flags = view.getUint8(16);
           const isKey = (flags & 0x01) !== 0;
+          const isCsdOnly = (flags & 0x02) !== 0;
+          if (isCsdOnly) return;
+          if (waitingForKey) {
+            if (!isKey) return;
+            waitingForKey = false;
+          }
           const nal = new Uint8Array(ev.data, 20, payloadLen - 4);
-          decoder.decode(new EncodedVideoChunk({
-            type: isKey ? 'key' : 'delta',
-            timestamp: ptsUs,
-            data: nal
-          }));
+          try {
+            decoder.decode(new EncodedVideoChunk({
+              type: isKey ? 'key' : 'delta',
+              timestamp: ptsUs,
+              data: nal
+            }));
+          } catch (_) {
+            waitingForKey = true;
+            requestKeyframe();
+          }
         }
       };
     }
@@ -125,8 +190,7 @@
     canvas.addEventListener('pointerup', (e) => sendTouch(2, e));
     canvas.addEventListener('pointercancel', (e) => sendTouch(3, e));
 
-    initDecoder();
-    connect();
+    initDecoder().then(connect);
   </script>
 </body>
 </html>

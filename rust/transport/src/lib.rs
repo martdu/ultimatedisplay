@@ -4,16 +4,18 @@ pub mod usb_aoa;
 
 use bytes::Bytes;
 use displaybridge_protocol::TouchPacket;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 
-/// Gemeinsamer Frame-Bus zwischen Hardware-Encoder (Pixel 9a) und allen verbundenen Clients
-/// (OnePlus Pad 3 per USB-C oder LAN sowie Browser-Clients im lokalen Netzwerk).
+/// Gemeinsamer Frame-Bus zwischen Hardware-Encoder (Pixel 9a) und allen verbundenen Clients.
+/// Speichert SPS/PPS/VPS-Header (CSD) und letztes Keyframe für verzögerungsfreien Sofortstart.
 #[derive(Clone)]
 pub struct StreamHub {
-    /// Broadcast-Kanal für fertig geframte Video-Pakete (Zero-Copy Arc<Bytes>).
     pub video_tx: broadcast::Sender<Bytes>,
-    /// Rückkanal für Touch-, Stylus-, Tastatur- und Navigations-Events an den Android-Host.
     pub input_tx: mpsc::UnboundedSender<InputCommand>,
+    pub raw_csd: Arc<Mutex<Option<Bytes>>>,
+    pub framed_csd: Arc<Mutex<Option<Bytes>>>,
+    pub last_keyframe: Arc<Mutex<Option<Bytes>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -26,10 +28,48 @@ pub enum InputCommand {
 
 impl StreamHub {
     pub fn new() -> (Self, mpsc::UnboundedReceiver<InputCommand>) {
-        // Kleine Ring-Kapazität (4 Frames), damit bei langsamen WLAN-Clients keine Latenz aufstaut.
-        let (video_tx, _) = broadcast::channel(4);
+        let (video_tx, _) = broadcast::channel(8);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
-        (Self { video_tx, input_tx }, input_rx)
+        (
+            Self {
+                video_tx,
+                input_tx,
+                raw_csd: Arc::new(Mutex::new(None)),
+                framed_csd: Arc::new(Mutex::new(None)),
+                last_keyframe: Arc::new(Mutex::new(None)),
+            },
+            input_rx,
+        )
+    }
+
+    pub fn store_raw_csd(&self, raw: Bytes) {
+        if let Ok(mut guard) = self.raw_csd.lock() {
+            *guard = Some(raw);
+        }
+    }
+
+    pub fn get_raw_csd(&self) -> Option<Bytes> {
+        self.raw_csd.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn store_framed_csd(&self, pkt: Bytes) {
+        if let Ok(mut guard) = self.framed_csd.lock() {
+            *guard = Some(pkt);
+        }
+    }
+
+    pub fn get_framed_csd(&self) -> Option<Bytes> {
+        self.framed_csd.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn store_last_keyframe(&self, pkt: Bytes) {
+        if let Ok(mut guard) = self.last_keyframe.lock() {
+            *guard = Some(pkt);
+        }
+    }
+
+    pub fn get_last_keyframe(&self) -> Option<Bytes> {
+        self.last_keyframe.lock().ok().and_then(|g| g.clone())
     }
 
     #[inline]

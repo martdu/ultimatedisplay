@@ -11,4 +11,3 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "net", "io-util", "sy
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 mdns-sd = "0.13"
-tracing = "0.1"

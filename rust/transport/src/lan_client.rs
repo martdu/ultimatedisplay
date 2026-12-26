@@ -1,5 +1,5 @@
 use bytes::BytesMut;
-use displaybridge_protocol::{FrameHeader, PacketType, HEADER_LEN};
+use displaybridge_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -16,7 +16,9 @@ where
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
 
-    // Touch-Rückkanal (Tablet -> Smartphone)
+    // Beim Start sofort ein frisches Keyframe anfordern
+    let _ = writer.write_all(&encode_keyframe_request(1)).await;
+
     let tx_task = tokio::spawn(async move {
         while let Some(pkt) = touch_rx.recv().await {
             if writer.write_all(&pkt).await.is_err() {
@@ -25,7 +27,6 @@ where
         }
     });
 
-    // Video-Empfangsschleife mit wiederverwendetem Puffer (keine per-Frame Allokation)
     let mut hdr_buf = [0u8; HEADER_LEN];
     let mut payload_buf = BytesMut::with_capacity(256 * 1024);
 

@@ -21,13 +21,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "Apache-2.0"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
+lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
@@ -38,7 +38,7 @@ strip = "symbols"
       name: 'Cargo.toml',
       category: 'rust-protocol',
       language: 'toml',
-      summary: 'Zero-Copy Binärprotokoll ohne unnötige Heap-Allokationen.',
+      summary: 'Zero-Copy Binärprotokoll für Video-NALUs, Touch, Stylus und Navigation.',
       content: `[package]
 name = "displaybridge-protocol"
 version.workspace = true
@@ -54,7 +54,7 @@ thiserror = "2.0"
       name: 'lib.rs',
       category: 'rust-protocol',
       language: 'rust',
-      summary: 'Kompaktes 16-Byte Framing für Video-NALUs, Multi-Touch/Stylus & Display-Konfiguration.',
+      summary: 'Kompaktes 16-Byte Framing + Encoder/Decoder für Video, 28-Byte Touch & Navigation.',
       content: `use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
 
@@ -160,18 +160,14 @@ pub enum ToolType {
     Mouse = 3,
 }
 
-/// 12-Byte Payload (gesamt 28 Byte inkl. Header) — passt in ein einzelnes USB-Bulk-Mikropaket.
 #[derive(Debug, Clone, Copy)]
 pub struct TouchPacket {
     pub action: TouchAction,
     pub pointer_id: u8,
     pub tool_type: ToolType,
     pub pointer_count: u8,
-    /// Normalisierte X-Koordinate (0..=65535)
     pub norm_x: u16,
-    /// Normalisierte Y-Koordinate (0..=65535)
     pub norm_y: u16,
-    /// Normalisierter Druck (0..=65535) für Finger & OnePlus Stylus
     pub pressure: u16,
     pub tilt: u16,
 }
@@ -224,18 +220,20 @@ impl FrameHeader {
     }
 }
 
-/// Verpackt eine Hardware-Encoder-Access-Unit (Annex-B H.264/HEVC) mit minimalem Overhead.
-pub fn encode_video_frame(
+/// Verpackt eine Hardware-Encoder-Access-Unit (optional mit vorangestellten SPS/PPS-Headern).
+pub fn encode_video_frame_with_prefix(
     seq: u32,
     pts_us: u32,
     is_keyframe: bool,
     is_csd: bool,
     codec: VideoCodec,
+    csd_prefix: Option<&[u8]>,
     nal_bytes: &[u8],
     out: &mut BytesMut,
 ) {
     out.clear();
-    let payload_len = (4 + nal_bytes.len()) as u32;
+    let prefix_len = csd_prefix.map_or(0, |p| p.len());
+    let payload_len = (4 + prefix_len + nal_bytes.len()) as u32;
     out.reserve(HEADER_LEN + payload_len as usize);
 
     let header = FrameHeader {
@@ -251,12 +249,62 @@ pub fn encode_video_frame(
         flags |= 0x01;
     }
     if is_csd {
-        flags |= 0x02; // Codec Specific Data (SPS/PPS/VPS)
+        flags |= 0x02;
     }
     out.put_u8(flags);
     out.put_u8(codec as u8);
-    out.put_u16(0); // reserved
+    out.put_u16(0);
+    if let Some(prefix) = csd_prefix {
+        out.put_slice(prefix);
+    }
     out.put_slice(nal_bytes);
+}
+
+pub fn encode_touch_packet(seq: u32, pts_us: u32, t: TouchPacket) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 12);
+    FrameHeader {
+        packet_type: PacketType::TouchEvent,
+        seq,
+        pts_us,
+        payload_len: 12,
+    }
+    .encode_into(&mut out);
+    out.put_u8(t.action as u8);
+    out.put_u8(t.pointer_id);
+    out.put_u8(t.tool_type as u8);
+    out.put_u8(t.pointer_count);
+    out.put_u16(t.norm_x);
+    out.put_u16(t.norm_y);
+    out.put_u16(t.pressure);
+    out.put_u16(t.tilt);
+    out.to_vec()
+}
+
+pub fn encode_nav_packet(seq: u32, pts_us: u32, nav_cmd: u8) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN + 4);
+    FrameHeader {
+        packet_type: PacketType::NavAction,
+        seq,
+        pts_us,
+        payload_len: 4,
+    }
+    .encode_into(&mut out);
+    out.put_u8(nav_cmd);
+    out.put_u8(0);
+    out.put_u16(0);
+    out.to_vec()
+}
+
+pub fn encode_keyframe_request(seq: u32) -> Vec<u8> {
+    let mut out = BytesMut::with_capacity(HEADER_LEN);
+    FrameHeader {
+        packet_type: PacketType::KeyframeRequest,
+        seq,
+        pts_us: 0,
+        payload_len: 0,
+    }
+    .encode_into(&mut out);
+    out.to_vec()
 }
 
 pub fn decode_touch_payload(mut payload: Bytes) -> Result<TouchPacket, ProtocolError> {
@@ -316,7 +364,6 @@ tokio = { version = "1.43", features = ["rt-multi-thread", "net", "io-util", "sy
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 mdns-sd = "0.13"
-tracing = "0.1"
 `,
     },
     {
@@ -324,23 +371,25 @@ tracing = "0.1"
       name: 'lib.rs',
       category: 'rust-transport',
       language: 'rust',
-      summary: 'Zentraler Broadcast-Hub: Verteilt Encoder-Frames gleichzeitig an USB-C, Native LAN & Browser.',
+      summary: 'Zentraler Broadcast-Hub mit SPS/PPS-Cache für sofortiges Bild bei jedem neuen Client.',
       content: `pub mod lan_client;
 pub mod lan_server;
 pub mod usb_aoa;
 
 use bytes::Bytes;
 use displaybridge_protocol::TouchPacket;
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, mpsc};
 
-/// Gemeinsamer Frame-Bus zwischen Hardware-Encoder (Pixel 9a) und allen verbundenen Clients
-/// (OnePlus Pad 3 per USB-C oder LAN sowie Browser-Clients im lokalen Netzwerk).
+/// Gemeinsamer Frame-Bus zwischen Hardware-Encoder (Pixel 9a) und allen verbundenen Clients.
+/// Speichert SPS/PPS/VPS-Header (CSD) und letztes Keyframe für verzögerungsfreien Sofortstart.
 #[derive(Clone)]
 pub struct StreamHub {
-    /// Broadcast-Kanal für fertig geframte Video-Pakete (Zero-Copy Arc<Bytes>).
     pub video_tx: broadcast::Sender<Bytes>,
-    /// Rückkanal für Touch-, Stylus-, Tastatur- und Navigations-Events an den Android-Host.
     pub input_tx: mpsc::UnboundedSender<InputCommand>,
+    pub raw_csd: Arc<Mutex<Option<Bytes>>>,
+    pub framed_csd: Arc<Mutex<Option<Bytes>>>,
+    pub last_keyframe: Arc<Mutex<Option<Bytes>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -353,10 +402,48 @@ pub enum InputCommand {
 
 impl StreamHub {
     pub fn new() -> (Self, mpsc::UnboundedReceiver<InputCommand>) {
-        // Kleine Ring-Kapazität (4 Frames), damit bei langsamen WLAN-Clients keine Latenz aufstaut.
-        let (video_tx, _) = broadcast::channel(4);
+        let (video_tx, _) = broadcast::channel(8);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
-        (Self { video_tx, input_tx }, input_rx)
+        (
+            Self {
+                video_tx,
+                input_tx,
+                raw_csd: Arc::new(Mutex::new(None)),
+                framed_csd: Arc::new(Mutex::new(None)),
+                last_keyframe: Arc::new(Mutex::new(None)),
+            },
+            input_rx,
+        )
+    }
+
+    pub fn store_raw_csd(&self, raw: Bytes) {
+        if let Ok(mut guard) = self.raw_csd.lock() {
+            *guard = Some(raw);
+        }
+    }
+
+    pub fn get_raw_csd(&self) -> Option<Bytes> {
+        self.raw_csd.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn store_framed_csd(&self, pkt: Bytes) {
+        if let Ok(mut guard) = self.framed_csd.lock() {
+            *guard = Some(pkt);
+        }
+    }
+
+    pub fn get_framed_csd(&self) -> Option<Bytes> {
+        self.framed_csd.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn store_last_keyframe(&self, pkt: Bytes) {
+        if let Ok(mut guard) = self.last_keyframe.lock() {
+            *guard = Some(pkt);
+        }
+    }
+
+    pub fn get_last_keyframe(&self) -> Option<Bytes> {
+        self.last_keyframe.lock().ok().and_then(|g| g.clone())
     }
 
     #[inline]
@@ -378,8 +465,6 @@ use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEAD
 use std::os::fd::RawFd;
 use tokio::sync::broadcast;
 
-/// Direktes USB-C Bulk-Streaming über den von Android UsbManager übergebenen
-/// ParcelFileDescriptor (detachFd()). Keine JNI-Array-Kopien pro Frame.
 pub struct UsbAoaLink {
     fd: RawFd,
 }
@@ -389,35 +474,41 @@ impl UsbAoaLink {
         Self { fd }
     }
 
-    /// Startet zwei dedizierte OS-Threads für blockfreies Full-Duplex USB-Bulk-I/O:
-    /// - TX-Thread: Schreibt Video-Pakete mit 64KB-Chunks direkt auf den USB-C Endpoint.
-    /// - RX-Thread: Liest 28-Byte Touch-Pakete mit minimaler Latenz (< 0.5 ms).
     pub fn spawn_host_loops(self, hub: StreamHub) {
         let fd_tx = self.fd;
         let fd_rx = self.fd;
         let mut video_rx = hub.video_tx.subscribe();
         let input_tx = hub.input_tx.clone();
+        let hub_tx = hub.clone();
 
-        // Video-Downlink (Smartphone -> Tablet über USB-C)
         std::thread::Builder::new()
             .name("db-usb-tx".into())
-            .spawn(move || loop {
-                match video_rx.blocking_recv() {
-                    Ok(frame) => {
-                        if write_all_fd(fd_tx, &frame).is_err() {
-                            break;
+            .spawn(move || {
+                // Direkt beim Verbinden CSD + Keyframe schicken
+                if let Some(csd) = hub_tx.get_framed_csd() {
+                    let _ = write_all_fd(fd_tx, &csd);
+                }
+                if let Some(kf) = hub_tx.get_last_keyframe() {
+                    let _ = write_all_fd(fd_tx, &kf);
+                }
+                let _ = input_tx.send(InputCommand::RequestKeyframe);
+
+                loop {
+                    match video_rx.blocking_recv() {
+                        Ok(frame) => {
+                            if write_all_fd(fd_tx, &frame).is_err() {
+                                break;
+                            }
                         }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = input_tx.send(InputCommand::RequestKeyframe);
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
-                    Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Frame übersprungen -> Keyframe anfordern, niemals Latenz stauen
-                        let _ = input_tx.send(InputCommand::RequestKeyframe);
-                    }
-                    Err(broadcast::error::RecvError::Closed) => break,
                 }
             })
             .expect("spawn usb tx thread");
 
-        // Touch-Uplink (Tablet -> Smartphone über USB-C)
         std::thread::Builder::new()
             .name("db-usb-rx".into())
             .spawn(move || {
@@ -485,7 +576,7 @@ fn read_exact_fd(fd: RawFd, mut dst: &mut [u8]) -> std::io::Result<()> {
       name: 'lan_server.rs',
       category: 'rust-transport',
       language: 'rust',
-      summary: 'Dual-Server auf dem Smartphone: Native TCP_NODELAY + eingebetteter HTTP/WebSocket-Browser-Server.',
+      summary: 'Dual-Server auf dem Smartphone: Native TCP_NODELAY + HTTP/WebSocket-Browser-Server mit Sofort-Keyframe.',
       content: `use crate::{InputCommand, StreamHub};
 use bytes::Bytes;
 use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
@@ -495,7 +586,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
-/// Eingebetteter Single-File Browser-Client — direkt vom Smartphone im lokalen WLAN abrufbar.
 const EMBEDDED_WEB_CLIENT: &str = include_str!("../../../web-client/index.html");
 
 pub async fn start_lan_servers(
@@ -504,7 +594,7 @@ pub async fn start_lan_servers(
     device_name: &str,
     hub: StreamHub,
 ) -> std::io::Result<()> {
-    // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch findet
+    // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch im WLAN findet
     if let Ok(mdns) = ServiceDaemon::new() {
         let service_type = "_displaybridge._tcp.local.";
         let host_label = format!("{}.local.", device_name.replace(' ', "-"));
@@ -527,7 +617,7 @@ pub async fn start_lan_servers(
     let hub_native = hub.clone();
     tokio::spawn(async move {
         while let Ok((stream, _addr)) = native_listener.accept().await {
-            let _ = stream.set_nodelay(true); // Nagle aus -> sofortige Zustellung
+            let _ = stream.set_nodelay(true);
             let client_hub = hub_native.clone();
             tokio::spawn(handle_native_client(stream, client_hub));
         }
@@ -550,9 +640,21 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
     let (mut reader, mut writer) = stream.into_split();
     let mut video_rx = hub.video_tx.subscribe();
     let input_tx = hub.input_tx.clone();
+    let initial_csd = hub.get_framed_csd();
+    let initial_kf = hub.get_last_keyframe();
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let tx_task = tokio::spawn(async move {
+        if let Some(csd) = initial_csd {
+            if writer.write_all(&csd).await.is_err() {
+                return;
+            }
+        }
+        if let Some(kf) = initial_kf {
+            if writer.write_all(&kf).await.is_err() {
+                return;
+            }
+        }
         while let Ok(frame) = video_rx.recv().await {
             if writer.write_all(&frame).await.is_err() {
                 break;
@@ -576,7 +678,6 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
 }
 
 async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
-    // Erste Bytes ansehen: WebSocket-Upgrade oder normaler HTTP-GET für index.html?
     let mut peek_buf = [0u8; 512];
     let Ok(n) = stream.peek(&mut peek_buf).await else {
         return;
@@ -600,9 +701,16 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut video_rx = hub.video_tx.subscribe();
     let input_tx = hub.input_tx.clone();
+    let initial_kf = hub.get_last_keyframe();
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let send_loop = tokio::spawn(async move {
+        // Sofort letztes Self-Contained Keyframe ([SPS][PPS][IDR]) senden -> kein schwarzer Bildschirm!
+        if let Some(kf) = initial_kf {
+            if ws_tx.send(Message::Binary(kf)).await.is_err() {
+                return;
+            }
+        }
         while let Ok(frame) = video_rx.recv().await {
             if ws_tx.send(Message::Binary(frame)).await.is_err() {
                 break;
@@ -653,7 +761,7 @@ fn dispatch_input_packet(
       language: 'rust',
       summary: 'Low-Latency LAN-Receiver-Client für das OnePlus Pad 3 mit sofortigem Touch-Rückkanal.',
       content: `use bytes::BytesMut;
-use displaybridge_protocol::{FrameHeader, PacketType, HEADER_LEN};
+use displaybridge_protocol::{encode_keyframe_request, FrameHeader, PacketType, HEADER_LEN};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -670,7 +778,9 @@ where
     stream.set_nodelay(true)?;
     let (mut reader, mut writer) = stream.into_split();
 
-    // Touch-Rückkanal (Tablet -> Smartphone)
+    // Beim Start sofort ein frisches Keyframe anfordern
+    let _ = writer.write_all(&encode_keyframe_request(1)).await;
+
     let tx_task = tokio::spawn(async move {
         while let Some(pkt) = touch_rx.recv().await {
             if writer.write_all(&pkt).await.is_err() {
@@ -679,7 +789,6 @@ where
         }
     });
 
-    // Video-Empfangsschleife mit wiederverwendetem Puffer (keine per-Frame Allokation)
     let mut hdr_buf = [0u8; HEADER_LEN];
     let mut payload_buf = BytesMut::with_capacity(256 * 1024);
 
@@ -710,7 +819,7 @@ where
       name: 'Cargo.toml',
       category: 'rust-jni',
       language: 'toml',
-      summary: 'cdylib Crate kompiliert zu libdisplaybridge.so für beide Android-Apps.',
+      summary: 'cdylib Crate kompiliert zu libdisplaybridge.so für Host (Pixel 9a) & Receiver (OnePlus Pad 3).',
       content: `[package]
 name = "displaybridge-jni"
 version.workspace = true
@@ -735,20 +844,30 @@ log = "0.4"
       name: 'lib.rs',
       category: 'rust-jni',
       language: 'rust',
-      summary: 'Zero-Copy JNI-Brücke via DirectByteBuffer (GetDirectBufferAddress) von MediaCodec zu Rust.',
-      content: `use bytes::BytesMut;
-use displaybridge_protocol::{encode_video_frame, VideoCodec};
-use displaybridge_transport::{lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
+      summary: 'Komplette JNI-Brücke für beide Android-Apps: Host Zero-Copy Streaming + Receiver LAN-Client & Touch-Rückkanal.',
+      content: `use bytes::{Bytes, BytesMut};
+use displaybridge_protocol::{
+    encode_nav_packet, encode_touch_packet, encode_video_frame_with_prefix, ToolType, TouchAction,
+    TouchPacket, VideoCodec,
+};
+use displaybridge_transport::{lan_client, lan_server, usb_aoa::UsbAoaLink, InputCommand, StreamHub};
 use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
 static RUNTIME: OnceLock<Runtime> = OnceLock::new();
 static HUB: OnceLock<StreamHub> = OnceLock::new();
 static FRAME_SEQ: AtomicU32 = AtomicU32::new(1);
+static TOUCH_SEQ: AtomicU32 = AtomicU32::new(1);
+
+// Receiver-Client State (OnePlus Pad 3)
+static RECEIVER_TX: OnceLock<Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>> = OnceLock::new();
+static RECEIVER_TASK: OnceLock<Mutex<Option<JoinHandle<()>>>> = OnceLock::new();
 
 fn runtime() -> &'static Runtime {
     RUNTIME.get_or_init(|| {
@@ -760,8 +879,18 @@ fn runtime() -> &'static Runtime {
     })
 }
 
-/// Initialisiert die Rust-Engine auf dem Pixel 9a (Host), startet LAN + Browser-Server
-/// und leitet eingehende Touch-/Nav-Pakete per JNI-Callback an den TouchInjector weiter.
+fn receiver_tx_slot() -> &'static Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>> {
+    RECEIVER_TX.get_or_init(|| Mutex::new(None))
+}
+
+fn receiver_task_slot() -> &'static Mutex<Option<JoinHandle<()>>> {
+    RECEIVER_TASK.get_or_init(|| Mutex::new(None))
+}
+
+// ============================================================================
+// HOST (Smartphone / Pixel 9a)
+// ============================================================================
+
 #[no_mangle]
 pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'local>(
     mut env: JNIEnv<'local>,
@@ -789,15 +918,17 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'l
         Err(_) => return 0,
     };
 
+    if HUB.get().is_some() {
+        return 1;
+    }
+
     let (hub, mut input_rx) = StreamHub::new();
     let _ = HUB.set(hub.clone());
 
-    // LAN + WebSocket Server im Tokio Runtime starten
     runtime().spawn(async move {
         let _ = lan_server::start_lan_servers(native_port as u16, ws_port as u16, &name, hub).await;
     });
 
-    // Dedizierter Input-Dispatch-Thread -> ruft Kotlin TouchInjector.onRemoteTouch() auf
     std::thread::Builder::new()
         .name("db-touch-dispatch".into())
         .spawn(move || {
@@ -846,7 +977,6 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_startHostEngine<'l
     1
 }
 
-/// Übernimmt einen offenen USB-C AOA v2 File-Descriptor aus Android UsbManager.
 #[no_mangle]
 pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_attachUsbFd<'local>(
     _env: JNIEnv<'local>,
@@ -858,8 +988,7 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_attachUsbFd<'local
     }
 }
 
-/// ZERO-COPY Hot-Path: Liest direkt aus dem nativen MediaCodec DirectByteBuffer
-/// ohne eine JVM-ByteArray-Kopie zu erzeugen und verteilt das Paket an alle Clients.
+/// ZERO-COPY Hot-Path mit automatischem SPS/PPS-Caching und Keyframe-Vorsatz.
 #[no_mangle]
 pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_pushEncodedFrame<'local>(
     env: JNIEnv<'local>,
@@ -884,34 +1013,191 @@ pub extern "system" fn Java_${jniPkgPrefix}_host_NativeBridge_pushEncodedFrame<'
         _ => VideoCodec::H264,
     };
 
+    let key = is_keyframe != 0;
+    let csd = is_csd != 0;
     let seq = FRAME_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut framed = BytesMut::with_capacity(20 + nal_slice.len());
-    encode_video_frame(
-        seq,
-        (pts_us & 0xFFFF_FFFF) as u32,
-        is_keyframe != 0,
-        is_csd != 0,
-        codec,
-        nal_slice,
-        &mut framed,
-    );
-    hub.publish_video_packet(framed.freeze());
+    let pts = (pts_us & 0xFFFF_FFFF) as u32;
+
+    if csd {
+        hub.store_raw_csd(Bytes::copy_from_slice(nal_slice));
+        let mut framed = BytesMut::with_capacity(20 + nal_slice.len());
+        encode_video_frame_with_prefix(seq, pts, false, true, codec, None, nal_slice, &mut framed);
+        let frozen = framed.freeze();
+        hub.store_framed_csd(frozen.clone());
+        hub.publish_video_packet(frozen);
+        return;
+    }
+
+    // Bei jedem Keyframe SPS/PPS direkt voranstellen -> Browser & Tablet starten sofort ohne Schwarzbild
+    let cached_csd = if key { hub.get_raw_csd() } else { None };
+    let prefix_ref = cached_csd.as_deref();
+    let mut framed = BytesMut::with_capacity(20 + nal_slice.len() + prefix_ref.map_or(0, |p| p.len()));
+    encode_video_frame_with_prefix(seq, pts, key, false, codec, prefix_ref, nal_slice, &mut framed);
+    let frozen = framed.freeze();
+    if key {
+        hub.store_last_keyframe(frozen.clone());
+    }
+    hub.publish_video_packet(frozen);
 }
 
-/// Receiver-JNI-Einstiegspunkt für das Tablet (OnePlus Pad 3):
-/// Übergibt Touch- & Stylus-Events an den aktiven Rust-Rückkanal.
+// ============================================================================
+// RECEIVER (Tablet / OnePlus Pad 3)
+// ============================================================================
+
 #[no_mangle]
-pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverActivity_sendTouchToRust<'local>(
+pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_startLanClient<'local>(
+    mut env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    host_ip: JString<'local>,
+    port: jint,
+    callback: JObject<'local>,
+) -> jboolean {
+    android_logger::init_once(
+        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
+    );
+
+    let host: String = match env.get_string(&host_ip) {
+        Ok(s) => s.into(),
+        Err(_) => return 0,
+    };
+    let addr = format!("{}:{}", host.trim(), port);
+
+    let vm = Arc::new(match env.get_java_vm() {
+        Ok(v) => v,
+        Err(_) => return 0,
+    });
+    let cb_ref: GlobalRef = match env.new_global_ref(callback) {
+        Ok(r) => r,
+        Err(_) => return 0,
+    };
+
+    // Vorherige Verbindung sauber beenden
+    if let Ok(mut guard) = receiver_task_slot().lock() {
+        if let Some(handle) = guard.take() {
+            handle.abort();
+        }
+    }
+
+    let (touch_tx, touch_rx) = mpsc::unbounded_channel();
+    if let Ok(mut guard) = receiver_tx_slot().lock() {
+        *guard = Some(touch_tx);
+    }
+
+    let handle = runtime().spawn(async move {
+        let vm_cb = Arc::clone(&vm);
+        let cb_frame = cb_ref.clone();
+        let res = lan_client::connect_and_stream(&addr, touch_rx, move |pts_us, is_key, is_csd, nal| {
+            if let Ok(mut thread_env) = vm_cb.attach_current_thread() {
+                if let Ok(jarr) = thread_env.byte_array_from_slice(nal) {
+                    let obj: JObject = jarr.into();
+                    let _ = thread_env.call_method(
+                        cb_frame.as_obj(),
+                        "onVideoFrame",
+                        "([BIJZZ)V",
+                        &[
+                            JValue::Object(&obj),
+                            JValue::Int(nal.len() as jint),
+                            JValue::Long(pts_us as jlong),
+                            JValue::Bool(if is_key { 1 } else { 0 }),
+                            JValue::Bool(if is_csd { 1 } else { 0 }),
+                        ],
+                    );
+                }
+            }
+        })
+        .await;
+
+        if let Ok(mut thread_env) = vm.attach_current_thread() {
+            let reason = match res {
+                Ok(_) => "Verbindung beendet".to_string(),
+                Err(e) => format!("Verbindungsfehler: {}", e),
+            };
+            if let Ok(jmsg) = thread_env.new_string(reason) {
+                let obj: JObject = jmsg.into();
+                let _ = thread_env.call_method(
+                    cb_ref.as_obj(),
+                    "onDisconnected",
+                    "(Ljava/lang/String;)V",
+                    &[JValue::Object(&obj)],
+                );
+            }
+        }
+    });
+
+    if let Ok(mut guard) = receiver_task_slot().lock() {
+        *guard = Some(handle);
+    }
+    1
+}
+
+#[no_mangle]
+pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_stopReceiver<'local>(
     _env: JNIEnv<'local>,
-    _obj: JObject<'local>,
-    _action: jint,
-    _pointer_id: jint,
-    _tool_type: jint,
-    _norm_x: jint,
-    _norm_y: jint,
-    _pressure: jint,
+    _cls: JClass<'local>,
 ) {
-    // Wird über aktiven LAN/USB-Client-Channel versendet
+    if let Ok(mut guard) = receiver_task_slot().lock() {
+        if let Some(handle) = guard.take() {
+            handle.abort();
+        }
+    }
+    if let Ok(mut guard) = receiver_tx_slot().lock() {
+        *guard = None;
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_sendTouch<'local>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    action: jint,
+    pointer_id: jint,
+    tool_type: jint,
+    norm_x: jint,
+    norm_y: jint,
+    pressure: jint,
+) {
+    let tx_opt = receiver_tx_slot().lock().ok().and_then(|g| g.clone());
+    let Some(tx) = tx_opt else { return };
+
+    let act = match action {
+        0 => TouchAction::Down,
+        1 => TouchAction::Move,
+        2 => TouchAction::Up,
+        _ => TouchAction::Cancel,
+    };
+    let tool = match tool_type {
+        2 => ToolType::Stylus,
+        3 => ToolType::Mouse,
+        _ => ToolType::Finger,
+    };
+    let seq = TOUCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pkt = encode_touch_packet(
+        seq,
+        0,
+        TouchPacket {
+            action: act,
+            pointer_id: (pointer_id & 0xFF) as u8,
+            tool_type: tool,
+            pointer_count: 1,
+            norm_x: norm_x.clamp(0, 65535) as u16,
+            norm_y: norm_y.clamp(0, 65535) as u16,
+            pressure: pressure.clamp(0, 65535) as u16,
+            tilt: 0,
+        },
+    );
+    let _ = tx.send(pkt);
+}
+
+#[no_mangle]
+pub extern "system" fn Java_${jniPkgPrefix}_receiver_ReceiverNativeBridge_sendNav<'local>(
+    _env: JNIEnv<'local>,
+    _cls: JClass<'local>,
+    nav_cmd: jint,
+) {
+    let tx_opt = receiver_tx_slot().lock().ok().and_then(|g| g.clone());
+    let Some(tx) = tx_opt else { return };
+    let seq = TOUCH_SEQ.fetch_add(1, Ordering::Relaxed);
+    let _ = tx.send(encode_nav_packet(seq, 0, (nav_cmd & 0xFF) as u8));
 }
 `,
     },

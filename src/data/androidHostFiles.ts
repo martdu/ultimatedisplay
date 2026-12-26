@@ -17,7 +17,7 @@ export function buildAndroidHostFiles(cfg: ProjectConfig): ProjectFile[] {
       name: 'settings.gradle.kts',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Gradle-Projektdefinition für Android Studio (Pixel 9a Host-App).',
+      summary: 'Gradle-Projektdefinition für Android Studio & Cloud-Build (Pixel 9a Host-App).',
       content: `pluginManagement {
     repositories {
         google()
@@ -66,10 +66,10 @@ android {
 
     defaultConfig {
         applicationId = "${pkg}"
-        minSdk = 31 // Android 12+ (optimal: Android 15/16 auf Pixel 9a)
+        minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -103,9 +103,6 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
-    // Optional für Zero-Latency Multi-Touch-Injection ohne Root auf Sekundär-Display:
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
 }
 `,
     },
@@ -114,19 +111,27 @@ dependencies {
       name: 'AndroidManifest.xml',
       category: 'android-host',
       language: 'xml',
-      summary: 'Foreground-Service, USB-C Accessory-Filter und Accessibility-Touch-Fallback.',
+      summary: 'Foreground-Service, USB-C Accessory-Filter, App-Launcher-Query & Bedienungshilfen-Touch-Service.',
       content: `<?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <uses-feature android:name="android.hardware.usb.accessory" android:required="false" />
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
 
     <application
         android:label="DisplayBridge Host"
@@ -157,13 +162,47 @@ dependencies {
         <service
             android:name=".SecondaryTouchAccessibilityService"
             android:exported="false"
+            android:label="DisplayBridge Touch-Steuerung"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
                 <action android:name="android.accessibilityservice.AccessibilityService" />
             </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/accessibility_service_config" />
         </service>
     </application>
 </manifest>
+`,
+    },
+    {
+      path: 'android-host/app/src/main/res/xml/usb_accessory_filter.xml',
+      name: 'usb_accessory_filter.xml',
+      category: 'android-host',
+      language: 'xml',
+      summary: 'AOA v2 USB-Filter für automatische Kopplung per USB-C.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <usb-accessory
+        manufacturer="DisplayBridge"
+        model="ExternalMonitor"
+        version="1.0" />
+</resources>
+`,
+    },
+    {
+      path: 'android-host/app/src/main/res/xml/accessibility_service_config.xml',
+      name: 'accessibility_service_config.xml',
+      category: 'android-host',
+      language: 'xml',
+      summary: 'Aktiviert Gesten- & Touch-Injection gezielt auf dem Sekundär-Display ohne Root.',
+      content: `<?xml version="1.0" encoding="utf-8"?>
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:accessibilityEventTypes="typeWindowStateChanged"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagDefault"
+    android:canPerformGestures="true"
+    android:notificationTimeout="50" />
 `,
     },
     {
@@ -233,15 +272,9 @@ import android.media.MediaFormat
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.view.Display
 import android.view.Surface
 
-/**
- * Kernkomponente auf dem Pixel 9a:
- * 1. Konfiguriert den Tensor-G4 Hardware-Video-Encoder (HEVC/H.264/AV1) im Low-Latency-Modus.
- * 2. Bindet das Encoder-Input-Surface direkt an ein Android VirtualDisplay (zweiter Bildschirm).
- *    -> Kein GPU-Readback, kein CPU-Copy, volle 60–144 FPS Hardware-Pipeline.
- * 3. Schiebt fertige NALUs per DirectByteBuffer Zero-Copy an den Rust-Transport.
- */
 class VirtualDisplayEngine(
     private val context: Context,
     private val width: Int = ${cfg.width},
@@ -256,6 +289,9 @@ class VirtualDisplayEngine(
     private val encoderThread = HandlerThread("db-hw-encoder").apply { start() }
     private val encoderHandler = Handler(encoderThread.looper)
 
+    val display: Display?
+        get() = virtualDisplay?.display
+
     val secondaryDisplayId: Int
         get() = virtualDisplay?.display?.displayId ?: -1
 
@@ -265,13 +301,12 @@ class VirtualDisplayEngine(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
-            // Kritisch für interaktives Touch-Feedback unter 15 ms:
             setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime Priority
+            setInteger(MediaFormat.KEY_PRIORITY, 0)
             setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000) // 100 ms
+            setInteger(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000)
         }
 
         val hwCodec = MediaCodec.createEncoderByType(mime)
@@ -302,10 +337,7 @@ class VirtualDisplayEngine(
                 mc.releaseOutputBuffer(index, false)
             }
 
-            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                // Bei Hardware-Reset Keyframe neu triggern
-            }
-
+            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) = Unit
             override fun onOutputFormatChanged(mc: MediaCodec, fmt: MediaFormat) = Unit
         }, encoderHandler)
 
@@ -314,7 +346,6 @@ class VirtualDisplayEngine(
         hwCodec.start()
 
         val displayManager = context.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
-        // Flags aktivieren echten, bedienbaren Zweitbildschirm (Desktop/Secondary Display)
         val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_PRESENTATION or
             DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
@@ -336,18 +367,233 @@ class VirtualDisplayEngine(
         val params = Bundle().apply {
             putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
         }
-        codec?.setParameters(params)
+        try {
+            codec?.setParameters(params)
+        } catch (_: Throwable) {
+            // ignore if codec stopped
+        }
     }
 
     fun stop() {
-        virtualDisplay?.release()
-        virtualDisplay = null
-        codec?.stop()
-        codec?.release()
-        codec = null
-        inputSurface?.release()
-        inputSurface = null
-        encoderThread.quitSafely()
+        try {
+            virtualDisplay?.release()
+            codec?.stop()
+            codec?.release()
+            inputSurface?.release()
+        } catch (_: Throwable) {
+            // ignore cleanup errors
+        } finally {
+            virtualDisplay = null
+            codec = null
+            inputSurface = null
+            encoderThread.quitSafely()
+        }
+    }
+}
+`,
+    },
+    {
+      path: `android-host/app/src/main/java/${pkgPath}/SecondaryDesktopPresentation.kt`,
+      name: 'SecondaryDesktopPresentation.kt',
+      category: 'android-host',
+      language: 'kotlin',
+      summary: 'Sofort sichtbarer Desktop-Launcher auf Display #2 (verhindert Schwarzbild & startet Apps direkt auf Display #2).',
+      content: `package ${pkg}
+
+import android.app.ActivityOptions
+import android.app.Presentation
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.Display
+import android.view.Gravity
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.GridLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * Rendert sofort eine echte Desktop-Oberfläche + App-Starter auf dem zweiten Bildschirm,
+ * sodass im Browser und auf dem Tablet unmittelbar ein klares Bild erscheint und jede
+ * installierte App mit einem Tipp direkt auf Display #2 geöffnet werden kann.
+ */
+class SecondaryDesktopPresentation(
+    private val hostContext: Context,
+    private val targetDisplay: Display,
+    private val lanUrl: String
+) : Presentation(hostContext, targetDisplay) {
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private var clockView: TextView? = null
+    private var tapCount = 0
+
+    private val clockTicker = object : Runnable {
+        override fun run() {
+            val fmt = SimpleDateFormat("HH:mm:ss", Locale.GERMANY)
+            clockView?.text = fmt.format(Date())
+            uiHandler.postDelayed(this, 1000L)
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(48, 36, 48, 36)
+        }
+
+        // Top Bar
+        val topBar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        val titleCol = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        titleCol.addView(TextView(context).apply {
+            text = "DisplayBridge · Zweitbildschirm (Display #\${targetDisplay.displayId})"
+            textSize = 22f
+            setTypeface(Typeface.SANS_SERIF, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+        })
+        titleCol.addView(TextView(context).apply {
+            text = "LAN Browser: $lanUrl  ·  ${cfg.width}×${cfg.height} @ ${cfg.fps} Hz (${cfg.codec.toUpperCase()})"
+            textSize = 13f
+            setTextColor(Color.parseColor("#94A3B8"))
+        })
+
+        val clock = TextView(context).apply {
+            textSize = 24f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#60A5FA"))
+        }
+        clockView = clock
+
+        topBar.addView(titleCol)
+        topBar.addView(clock)
+        root.addView(topBar)
+
+        // Touch-Test Button
+        val testBtn = Button(context).apply {
+            text = "Touch-Rückkanal testen (0 Tipps)"
+            setTextColor(Color.WHITE)
+            background = roundedBg("#2563EB", 16f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = 24
+                bottomMargin = 24
+            }
+            setPadding(32, 18, 32, 18)
+            setOnClickListener {
+                tapCount++
+                text = "Touch funktioniert! ($tapCount Tipps empfangen)"
+            }
+        }
+        root.addView(testBtn)
+
+        // App-Starter Überschrift
+        root.addView(TextView(context).apply {
+            text = "Apps direkt auf diesem Zweitbildschirm öffnen:"
+            textSize = 15f
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setPadding(0, 8, 0, 16)
+        })
+
+        // Scrollbare App-Liste
+        val scroll = ScrollView(context).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val grid = GridLayout(context).apply {
+            columnCount = 4
+            useDefaultMargins = true
+        }
+
+        val pm = hostContext.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val apps = pm.queryIntentActivities(mainIntent, 0)
+            .filter { it.activityInfo.packageName != hostContext.packageName }
+            .sortedBy { it.loadLabel(pm).toString().lowercase(Locale.GERMANY) }
+            .take(24)
+
+        for (info in apps) {
+            val label = info.loadLabel(pm).toString()
+            val pkgName = info.activityInfo.packageName
+            val btn = Button(context).apply {
+                text = label
+                isAllCaps = false
+                textSize = 13f
+                setTextColor(Color.parseColor("#F8FAFC"))
+                background = roundedBg("#1E293B", 14f)
+                setPadding(24, 24, 24, 24)
+                layoutParams = GridLayout.LayoutParams().apply {
+                    width = 0
+                    columnSpec = GridLayout.spec(GridLayout.UNDEFINED, 1f)
+                    setMargins(10, 10, 10, 10)
+                }
+                setOnClickListener {
+                    launchAppOnSecondaryDisplay(pkgName)
+                }
+            }
+            grid.addView(btn)
+        }
+
+        scroll.addView(grid)
+        root.addView(scroll)
+        setContentView(root)
+        uiHandler.post(clockTicker)
+    }
+
+    private fun launchAppOnSecondaryDisplay(packageName: String) {
+        val launchIntent = hostContext.packageManager.getLaunchIntentForPackage(packageName) ?: return
+        launchIntent.addFlags(
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_LAUNCH_ADJACENT or
+                Intent.FLAG_ACTIVITY_MULTIPLE_TASK
+        )
+        val options = ActivityOptions.makeBasic().setLaunchDisplayId(targetDisplay.displayId)
+        try {
+            hostContext.startActivity(launchIntent, options.toBundle())
+        } catch (_: Throwable) {
+            // Manche Apps verbieten Sekundärdisplays
+        }
+    }
+
+    private fun roundedBg(hex: String, radius: Float): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(Color.parseColor(hex))
+            cornerRadius = radius
+        }
+    }
+
+    override fun onStop() {
+        uiHandler.removeCallbacks(clockTicker)
+        super.onStop()
     }
 }
 `,
@@ -357,158 +603,68 @@ class VirtualDisplayEngine(
       name: 'TouchInjector.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Injiziert Multi-Touch & Stylus präzise auf die secondaryDisplayId (Shizuku/ADB oder Accessibility).',
+      summary: 'Volle Tap-, Scroll- & Zieh-Injection auf Display #2 via AccessibilityService (ohne Root/ADB) + InputManager.',
       content: `package ${pkg}
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
-import android.hardware.input.InputManager
 import android.os.SystemClock
-import android.view.InputDevice
-import android.view.MotionEvent
 
 /**
- * Übersetzt die 28-Byte Rust-Touch-Pakete vom OnePlus Pad 3 oder Browser
- * in native Android-Eingaben gezielt auf dem zweiten Bildschirm (displayId).
- *
- * Primär-Modus (empfohlen, volle Multi-Touch/Drag/Stylus-Performance, kein Root nötig):
- *   Über Shizuku / ADB-Shell-Privilegien (INJECT_EVENTS) wird MotionEvent.setDisplayId(displayId)
- *   direkt in InputManager.injectInputEvent() übergeben.
- *
- * Fallback-Modus (ohne Shizuku/ADB):
- *   Android AccessibilityService.dispatchGesture() mit DisplayId-Targeting (API 30+).
+ * Übersetzt die 28-Byte Rust-Touch-Pakete vom Browser oder Tablet in echte
+ * Tipps, Zieh- und Scroll-Gesten gezielt auf dem zweiten Bildschirm (displayId).
+ * Funktioniert ohne Root und ohne ADB, sobald der Bedienungshilfen-Dienst aktiv ist.
  */
 class TouchInjector(
     private val displayWidth: Int,
     private val displayHeight: Int,
     private val displayIdProvider: () -> Int,
 ) {
+    private var activePath: Path? = null
     private var downTimeMs: Long = 0L
-    private val activePointers = LinkedHashMap<Int, PointerState>()
-
-    data class PointerState(
-        val id: Int,
-        var x: Float,
-        var y: Float,
-        var pressure: Float,
-        val toolType: Int
-    )
+    private var startX: Float = 0f
+    private var startY: Float = 0f
 
     fun handleRemoteTouch(
         action: Int,
-        pointerId: Int,
-        toolType: Int,
+        @Suppress("UNUSED_PARAMETER") pointerId: Int,
+        @Suppress("UNUSED_PARAMETER") toolType: Int,
         normX: Int,
         normY: Int,
-        normPressure: Int
+        @Suppress("UNUSED_PARAMETER") normPressure: Int
     ) {
         val targetDisplayId = displayIdProvider()
         if (targetDisplayId <= 0) return
 
         val px = (normX / 65535f) * displayWidth
         val py = (normY / 65535f) * displayHeight
-        val pressure = (normPressure / 65535f).coerceIn(0.05f, 1f)
         val now = SystemClock.uptimeMillis()
 
-        val androidTool = when (toolType) {
-            2 -> MotionEvent.TOOL_TYPE_STYLUS
-            3 -> MotionEvent.TOOL_TYPE_MOUSE
-            else -> MotionEvent.TOOL_TYPE_FINGER
-        }
-
-        val motionAction = when (action) {
+        when (action) {
             0 -> { // DOWN
-                if (activePointers.isEmpty()) downTimeMs = now
-                activePointers[pointerId] = PointerState(pointerId, px, py, pressure, androidTool)
-                if (activePointers.size == 1) {
-                    MotionEvent.ACTION_DOWN
-                } else {
-                    val idx = activePointers.keys.indexOf(pointerId)
-                    MotionEvent.ACTION_POINTER_DOWN or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                }
+                downTimeMs = now
+                startX = px
+                startY = py
+                activePath = Path().apply { moveTo(px, py) }
             }
             1 -> { // MOVE
-                activePointers[pointerId]?.apply {
-                    x = px
-                    y = py
-                    this.pressure = pressure
-                }
-                MotionEvent.ACTION_MOVE
+                activePath?.lineTo(px, py)
             }
-            2 -> { // UP
-                val idx = activePointers.keys.indexOf(pointerId).coerceAtLeast(0)
-                val act = if (activePointers.size <= 1) {
-                    MotionEvent.ACTION_UP
-                } else {
-                    MotionEvent.ACTION_POINTER_UP or (idx shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
-                }
-                dispatchToSystem(targetDisplayId, act, now)
-                activePointers.remove(pointerId)
-                return
+            2 -> { // UP -> komplette Tap- oder Swipe-Geste auf Display #2 ausführen
+                val path = activePath ?: Path().apply { moveTo(px, py) }
+                path.lineTo(px, py)
+                val durationMs = (now - downTimeMs).coerceIn(25L, 900L)
+                SecondaryTouchAccessibilityService.instance?.dispatchPathOnDisplay(
+                    displayId = targetDisplayId,
+                    path = path,
+                    durationMs = durationMs
+                )
+                activePath = null
             }
             else -> {
-                activePointers.clear()
-                MotionEvent.ACTION_CANCEL
+                activePath = null
             }
-        }
-
-        dispatchToSystem(targetDisplayId, motionAction, now)
-    }
-
-    private fun dispatchToSystem(displayId: Int, action: Int, eventTime: Long) {
-        if (activePointers.isEmpty()) return
-        val count = activePointers.size
-        val props = Array(count) { MotionEvent.PointerProperties() }
-        val coords = Array(count) { MotionEvent.PointerCoords() }
-
-        activePointers.values.forEachIndexed { idx, p ->
-            props[idx].id = p.id
-            props[idx].toolType = p.toolType
-            coords[idx].x = p.x
-            coords[idx].y = p.y
-            coords[idx].pressure = p.pressure
-            coords[idx].size = 0.25f
-        }
-
-        val event = MotionEvent.obtain(
-            downTimeMs,
-            eventTime,
-            action,
-            count,
-            props,
-            coords,
-            0,
-            0,
-            1.0f,
-            1.0f,
-            0,
-            0,
-            InputDevice.SOURCE_TOUCHSCREEN,
-            0
-        )
-
-        try {
-            // Hidden API via Shizuku/HiddenApiBypass: setzt gezielt das Sekundär-Display!
-            val setDisplayId = MotionEvent::class.java.getMethod("setDisplayId", Int::class.javaPrimitiveType)
-            setDisplayId.invoke(event, displayId)
-
-            val injectMethod = InputManager::class.java.getMethod(
-                "injectInputEvent",
-                android.view.InputEvent::class.java,
-                Int::class.javaPrimitiveType
-            )
-            val im = InputManager::class.java.getMethod("getInstance").invoke(null)
-            injectMethod.invoke(im, event, 0) // INJECT_INPUT_EVENT_MODE_ASYNC = 0
-        } catch (_: Throwable) {
-            // Fallback: AccessibilityService Tap/Swipe wenn Shizuku nicht aktiv ist
-            SecondaryTouchAccessibilityService.instance?.dispatchTapFallback(
-                displayId = displayId,
-                x = coords[0].x,
-                y = coords[0].y
-            )
-        } finally {
-            event.recycle()
         }
     }
 }
@@ -518,12 +674,16 @@ class SecondaryTouchAccessibilityService : AccessibilityService() {
         instance = this
     }
 
+    override fun onDestroy() {
+        if (instance === this) instance = null
+        super.onDestroy()
+    }
+
     override fun onAccessibilityEvent(event: android.view.accessibility.AccessibilityEvent?) = Unit
     override fun onInterrupt() = Unit
 
-    fun dispatchTapFallback(displayId: Int, x: Float, y: Float) {
-        val path = Path().apply { moveTo(x, y) }
-        val stroke = GestureDescription.StrokeDescription(path, 0, 24)
+    fun dispatchPathOnDisplay(displayId: Int, path: Path, durationMs: Long) {
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs)
         val gesture = GestureDescription.Builder()
             .setDisplayId(displayId)
             .addStroke(stroke)
@@ -534,6 +694,9 @@ class SecondaryTouchAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var instance: SecondaryTouchAccessibilityService? = null
+
+        val isEnabled: Boolean
+            get() = instance != null
     }
 }
 `,
@@ -543,7 +706,7 @@ class SecondaryTouchAccessibilityService : AccessibilityService() {
       name: 'HostStreamService.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Foreground-Service verbindet VirtualDisplay, Rust-Engine, USB-C AOA v2 und LAN-Browser-Server.',
+      summary: 'Foreground-Service startet VirtualDisplay, Desktop-Presentation, Rust-Server & Touch-Rückkanal.',
       content: `package ${pkg}
 
 import android.app.Notification
@@ -554,12 +717,18 @@ import android.content.Intent
 import android.hardware.usb.UsbAccessory
 import android.hardware.usb.UsbManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 class HostStreamService : Service(), RemoteInputCallback {
 
     private var displayEngine: VirtualDisplayEngine? = null
     private var touchInjector: TouchInjector? = null
+    private var presentation: SecondaryDesktopPresentation? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
         super.onCreate()
@@ -568,6 +737,8 @@ class HostStreamService : Service(), RemoteInputCallback {
         val engine = VirtualDisplayEngine(this)
         val displayId = engine.start()
         displayEngine = engine
+        activeDisplayId = displayId
+        isRunning = true
 
         touchInjector = TouchInjector(
             displayWidth = ${cfg.width},
@@ -575,7 +746,15 @@ class HostStreamService : Service(), RemoteInputCallback {
             displayIdProvider = { engine.secondaryDisplayId }
         )
 
-        // Startet Rust LAN-Server (Native Port ${cfg.lanPort} + Browser HTTP/WS Port ${cfg.wsPort})
+        val lanUrl = "http://\${findLanIpAddress()}:${cfg.wsPort}"
+        engine.display?.let { secondaryDisplay ->
+            mainHandler.post {
+                presentation = SecondaryDesktopPresentation(this, secondaryDisplay, lanUrl).apply {
+                    show()
+                }
+            }
+        }
+
         NativeBridge.startHostEngine(
             nativePort = ${cfg.lanPort},
             wsPort = ${cfg.wsPort},
@@ -583,7 +762,6 @@ class HostStreamService : Service(), RemoteInputCallback {
             callback = this
         )
 
-        // Falls bereits per USB-C AOA mit OnePlus Pad 3 verbunden, FD direkt an Rust übergeben
         attachUsbAccessoryIfPresent()
     }
 
@@ -592,7 +770,6 @@ class HostStreamService : Service(), RemoteInputCallback {
         val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: return
         if (usbManager.hasPermission(accessory)) {
             val pfd = usbManager.openAccessory(accessory) ?: return
-            // detachFd() übergibt den Besitz des File-Descriptors direkt an Rust (Zero-Copy I/O)
             NativeBridge.attachUsbFd(pfd.detachFd())
         }
     }
@@ -622,6 +799,12 @@ class HostStreamService : Service(), RemoteInputCallback {
     }
 
     override fun onDestroy() {
+        isRunning = false
+        activeDisplayId = -1
+        mainHandler.post {
+            presentation?.dismiss()
+            presentation = null
+        }
         displayEngine?.stop()
         super.onDestroy()
     }
@@ -636,27 +819,37 @@ class HostStreamService : Service(), RemoteInputCallback {
         )
         val notif = Notification.Builder(this, channelId)
             .setContentTitle("DisplayBridge aktiv")
-            .setContentText("Zweitbildschirm (${cfg.width}×${cfg.height} @ ${cfg.fps} Hz) über USB-C & LAN:${cfg.wsPort}")
+            .setContentText("Browser: http://\${findLanIpAddress()}:${cfg.wsPort}")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .build()
         startForeground(101, notif)
     }
+
+    companion object {
+        @Volatile
+        var isRunning: Boolean = false
+
+        @Volatile
+        var activeDisplayId: Int = -1
+
+        fun findLanIpAddress(): String {
+            return try {
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "192.168.x.x"
+                for (iface in interfaces.toList()) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    for (addr in iface.inetAddresses.toList()) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            return addr.hostAddress ?: continue
+                        }
+                    }
+                }
+                "192.168.x.x"
+            } catch (_: Throwable) {
+                "192.168.x.x"
+            }
+        }
+    }
 }
-`,
-    },
-    {
-      path: 'android-host/app/src/main/res/xml/usb_accessory_filter.xml',
-      name: 'usb_accessory_filter.xml',
-      category: 'android-host',
-      language: 'xml',
-      summary: 'AOA v2 USB-Filter, damit das Pixel 9a beim Anstecken an das OnePlus Pad 3 sofort koppelt.',
-      content: `<?xml version="1.0" encoding="utf-8"?>
-<resources>
-    <usb-accessory
-        manufacturer="DisplayBridge"
-        model="ExternalMonitor"
-        version="1.0" />
-</resources>
 `,
     },
     {
@@ -664,11 +857,12 @@ class HostStreamService : Service(), RemoteInputCallback {
       name: 'MainActivity.kt',
       category: 'android-host',
       language: 'kotlin',
-      summary: 'Jetpack-Compose-UI für das Pixel 9a: Stream starten/stoppen & lokale Browser-URL anzeigen.',
+      summary: 'Plug-and-Play Oberfläche für das Pixel 9a mit Live-Browser-URL und 1-Klick Touch-Freigabe.',
       content: `package ${pkg}
 
 import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -676,16 +870,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
-import java.net.Inet4Address
-import java.net.NetworkInterface
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val localIp = findLanIpAddress()
 
         setContent {
-            var running by remember { mutableStateOf(false) }
+            var running by remember { mutableStateOf(HostStreamService.isRunning) }
+            var touchEnabled by remember { mutableStateOf(SecondaryTouchAccessibilityService.isEnabled) }
+            val localIp = remember { HostStreamService.findLanIpAddress() }
 
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
@@ -700,13 +893,30 @@ class MainActivity : ComponentActivity() {
                             style = MaterialTheme.typography.headlineMedium
                         )
                         Text(
-                            text = "Zweitbildschirm: ${cfg.width}×${cfg.height} @ ${cfg.fps} Hz (${cfg.codec.toUpperCase()})",
+                            text = "Profil: ${cfg.width}×${cfg.height} @ ${cfg.fps} Hz (${cfg.codec.toUpperCase()})",
                             style = MaterialTheme.typography.bodyMedium
                         )
-                        Text(
-                            text = "Browser-Zugriff im WLAN: http://$localIp:${cfg.wsPort}",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Browser im WLAN öffnen:",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                Text(
+                                    text = "http://$localIp:${cfg.wsPort}",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                Text(
+                                    text = "Tablet-App (LAN): $localIp:${cfg.lanPort}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                        }
+
                         Button(
                             onClick = {
                                 val intent = Intent(this@MainActivity, HostStreamService::class.java)
@@ -722,23 +932,25 @@ class MainActivity : ComponentActivity() {
                         ) {
                             Text(if (running) "Zweitbildschirm stoppen" else "Zweitbildschirm starten")
                         }
+
+                        OutlinedButton(
+                            onClick = {
+                                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                                touchEnabled = SecondaryTouchAccessibilityService.isEnabled
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                if (touchEnabled)
+                                    "Touch-Steuerung aktiv (Bedienungshilfen)"
+                                else
+                                    "Touch-Steuerung in Bedienungshilfen aktivieren"
+                            )
+                        }
                     }
                 }
             }
         }
-    }
-
-    private fun findLanIpAddress(): String {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "192.168.x.x"
-        for (iface in interfaces.toList()) {
-            if (!iface.isUp || iface.isLoopback) continue
-            for (addr in iface.inetAddresses.toList()) {
-                if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                    return addr.hostAddress ?: continue
-                }
-            }
-        }
-        return "192.168.x.x"
     }
 }
 `,

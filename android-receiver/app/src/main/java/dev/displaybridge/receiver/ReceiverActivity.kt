@@ -1,18 +1,38 @@
 package dev.displaybridge.receiver
 
+import android.content.Context
 import android.hardware.usb.UsbManager
+import android.net.nsd.NsdManager
+import android.net.nsd.NsdServiceInfo
 import android.os.Bundle
 import android.view.SurfaceHolder
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 
-class ReceiverActivity : ComponentActivity(), SurfaceHolder.Callback {
+data class DiscoveredHost(val name: String, val ip: String, val port: Int)
+
+class ReceiverActivity : ComponentActivity(), ReceiverStreamCallback {
 
     private var decoderSurface: HardwareDecoderSurface? = null
-    private lateinit var touchView: TouchBackchannelView
     private lateinit var aoaManager: UsbHostAoaManager
+    private var nsdManager: NsdManager? = null
+    private var discoveryListener: NsdManager.DiscoveryListener? = null
+
+    private val discoveredHosts = mutableStateListOf<DiscoveredHost>()
+    private var activeHostIp by mutableStateOf<String?>(null)
+    private var statusMessage by mutableStateOf("Suche Pixel-Host im lokalen WLAN…")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -20,16 +40,190 @@ class ReceiverActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
         aoaManager = UsbHostAoaManager(usbManager)
-
-        touchView = TouchBackchannelView(this) { action, pointerId, toolType, nx, ny, pressure ->
-            // Übergibt 28-Byte Touch-Event sofort an den Rust-Client (USB-C oder LAN)
-            sendTouchToRust(action, pointerId, toolType, nx, ny, pressure)
-        }
-        touchView.holder.addCallback(this)
-        setContentView(touchView)
-
-        enableImmersiveFullscreen()
         tryConnectAttachedPhone(usbManager)
+        startMdnsDiscovery()
+
+        setContent {
+            var manualIp by remember { mutableStateOf("192.168.178.42") }
+
+            MaterialTheme {
+                val connectedIp = activeHostIp
+                if (connectedIp == null) {
+                    Surface(modifier = Modifier.fillMaxSize()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(32.dp),
+                            verticalArrangement = Arrangement.spacedBy(16.dp)
+                        ) {
+                            Text(
+                                text = "DisplayBridge Monitor",
+                                style = MaterialTheme.typography.headlineMedium
+                            )
+                            Text(
+                                text = statusMessage,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+
+                            if (discoveredHosts.isNotEmpty()) {
+                                Text(
+                                    text = "Gefundene Smartphones im WLAN:",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                discoveredHosts.forEach { host ->
+                                    Button(
+                                        onClick = { connectToHost(host.ip, host.port) },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("${host.name} verbinden (${host.ip}:${host.port})")
+                                    }
+                                }
+                            }
+
+                            HorizontalDivider()
+
+                            OutlinedTextField(
+                                value = manualIp,
+                                onValueChange = { manualIp = it },
+                                label = { Text("Smartphone IP-Adresse (WLAN)") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+
+                            Button(
+                                onClick = { connectToHost(manualIp.trim(), 8764) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("Per WLAN verbinden (Port 8764)")
+                            }
+                        }
+                    }
+                } else {
+                    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                TouchBackchannelView(ctx) { action, pointerId, toolType, nx, ny, pressure ->
+                                    ReceiverNativeBridge.sendTouch(action, pointerId, toolType, nx, ny, pressure)
+                                }.also { view ->
+                                    view.holder.addCallback(object : SurfaceHolder.Callback {
+                                        override fun surfaceCreated(holder: SurfaceHolder) {
+                                            decoderSurface = HardwareDecoderSurface(holder.surface).also { it.start() }
+                                            ReceiverNativeBridge.startLanClient(
+                                                connectedIp,
+                                                8764,
+                                                this@ReceiverActivity
+                                            )
+                                        }
+
+                                        override fun surfaceChanged(
+                                            holder: SurfaceHolder,
+                                            format: Int,
+                                            width: Int,
+                                            height: Int
+                                        ) = Unit
+
+                                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                                            ReceiverNativeBridge.stopReceiver()
+                                            decoderSurface?.stop()
+                                            decoderSurface = null
+                                        }
+                                    })
+                                }
+                            }
+                        )
+
+                        // Dezente Navigations- & Trennleiste oben rechts
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(onClick = { ReceiverNativeBridge.sendNav(1) }) {
+                                Text("Zurück")
+                            }
+                            FilledTonalButton(onClick = { ReceiverNativeBridge.sendNav(2) }) {
+                                Text("Home")
+                            }
+                            FilledTonalButton(onClick = { ReceiverNativeBridge.sendNav(3) }) {
+                                Text("Übersicht")
+                            }
+                            Button(onClick = { disconnect() }) {
+                                Text("Trennen")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun connectToHost(ip: String, @Suppress("UNUSED_PARAMETER") port: Int) {
+        if (ip.isBlank()) return
+        enableImmersiveFullscreen()
+        statusMessage = "Verbinde mit $ip…"
+        activeHostIp = ip
+    }
+
+    private fun disconnect() {
+        ReceiverNativeBridge.stopReceiver()
+        decoderSurface?.stop()
+        decoderSurface = null
+        activeHostIp = null
+        statusMessage = "Verbindung getrennt."
+    }
+
+    override fun onVideoFrame(
+        data: ByteArray,
+        length: Int,
+        ptsUs: Long,
+        isKeyframe: Boolean,
+        isCsd: Boolean
+    ) {
+        decoderSurface?.feedNalUnit(data, length, ptsUs, isKeyframe, isCsd)
+    }
+
+    override fun onDisconnected(reason: String) {
+        runOnUiThread {
+            statusMessage = reason
+            activeHostIp = null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startMdnsDiscovery() {
+        val mgr = getSystemService(Context.NSD_SERVICE) as NsdManager
+        nsdManager = mgr
+        val listener = object : NsdManager.DiscoveryListener {
+            override fun onDiscoveryStarted(regType: String) = Unit
+            override fun onServiceFound(service: NsdServiceInfo) {
+                mgr.resolveService(service, object : NsdManager.ResolveListener {
+                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
+                    override fun onServiceResolved(serviceInfo: NsdServiceInfo) {
+                        val ip = serviceInfo.host?.hostAddress ?: return
+                        val host = DiscoveredHost(serviceInfo.serviceName, ip, serviceInfo.port)
+                        runOnUiThread {
+                            if (discoveredHosts.none { it.ip == ip }) {
+                                discoveredHosts.add(host)
+                                statusMessage = "Host gefunden — tippe zum Verbinden."
+                            }
+                        }
+                    }
+                })
+            }
+
+            override fun onServiceLost(service: NsdServiceInfo) = Unit
+            override fun onDiscoveryStopped(serviceType: String) = Unit
+            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
+        }
+        discoveryListener = listener
+        try {
+            mgr.discoverServices("_displaybridge._tcp.", NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (_: Throwable) {
+            // ignore
+        }
     }
 
     private fun tryConnectAttachedPhone(usbManager: UsbManager) {
@@ -48,29 +242,15 @@ class ReceiverActivity : ComponentActivity(), SurfaceHolder.Callback {
         }
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        decoderSurface = HardwareDecoderSurface(holder.surface).also { it.start() }
-    }
-
-    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
-
-    override fun surfaceDestroyed(holder: SurfaceHolder) {
-        decoderSurface?.stop()
-        decoderSurface = null
-    }
-
-    private external fun sendTouchToRust(
-        action: Int,
-        pointerId: Int,
-        toolType: Int,
-        normX: Int,
-        normY: Int,
-        pressure: Int
-    )
-
-    companion object {
-        init {
-            System.loadLibrary("displaybridge")
+    override fun onDestroy() {
+        discoveryListener?.let {
+            try {
+                nsdManager?.stopServiceDiscovery(it)
+            } catch (_: Throwable) {
+                // ignore
+            }
         }
+        disconnect()
+        super.onDestroy()
     }
 }

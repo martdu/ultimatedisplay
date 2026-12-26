@@ -1,12 +1,12 @@
 import { ProjectConfig, ProjectFile } from '../types/project';
 
 export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
-  const codecString =
+  const codecCandidates =
     cfg.codec === 'hevc'
-      ? 'hev1.1.6.L120.90'
+      ? `['hev1.1.6.L120.90', 'hvc1.1.6.L120.90', 'avc1.640028', 'avc1.42E028']`
       : cfg.codec === 'av1'
-      ? 'av01.0.08M.08'
-      : 'avc1.640028';
+      ? `['av01.0.08M.08', 'avc1.640028']`
+      : `['avc1.640028', 'avc1.4D4028', 'avc1.42E028']`;
 
   return [
     {
@@ -14,7 +14,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
       name: 'index.html',
       category: 'web-client',
       language: 'html',
-      summary: 'Eingebetteter Browser-Receiver (WebCodecs VideoDecoder + WebSocket + Touch/Maus-Rückkanal).',
+      summary: 'Plug-and-Play Browser-Receiver (WebCodecs + Auto-Keyframe-Sync + Touch/Maus/Stylus-Rückkanal).',
       content: `<!doctype html>
 <html lang="de">
 <head>
@@ -24,18 +24,24 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #090d14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
-    header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; }
-    .controls { display: flex; gap: 8px; align-items: center; }
+    header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; }
+    .meta { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .controls { display: flex; gap: 8px; align-items: center; flex-shrink: 0; }
     button { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
     button:hover { background: #2563eb; border-color: #2563eb; }
-    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; }
+    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; background: #05080f; }
     canvas { max-width: 100%; max-height: 100%; background: #000; touch-action: none; cursor: crosshair; }
   </style>
 </head>
 <body>
   <header>
-    <div><strong>DisplayBridge Browser-Receiver</strong> · <span id="status">Verbinde…</span></div>
+    <div class="meta">
+      <strong>DisplayBridge</strong>
+      <span id="status">Verbinde…</span>
+      <span id="fps" style="color:#94a3b8;font-family:monospace;">0 FPS</span>
+    </div>
     <div class="controls">
+      <button onclick="requestKeyframe()">Bild neu laden</button>
       <button onclick="sendNav(1)">Zurück</button>
       <button onclick="sendNav(2)">Home</button>
       <button onclick="sendNav(3)">Übersicht</button>
@@ -50,17 +56,42 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
     const canvas = document.getElementById('screen');
     const ctx = canvas.getContext('2d');
     const statusEl = document.getElementById('status');
+    const fpsEl = document.getElementById('fps');
     const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/stream';
 
     let ws;
     let decoder;
     let seq = 1;
+    let waitingForKey = true;
+    let frameCount = 0;
 
-    function initDecoder() {
+    setInterval(() => {
+      fpsEl.textContent = frameCount + ' FPS';
+      frameCount = 0;
+    }, 1000);
+
+    async function initDecoder() {
       if (!('VideoDecoder' in window)) {
-        statusEl.textContent = 'WebCodecs wird von diesem Browser nicht unterstützt (Chrome/Edge/Safari 16.4+ nutzen)';
+        statusEl.textContent = 'WebCodecs nicht verfügbar — bitte Chrome, Edge oder Safari 16.4+ verwenden.';
         return;
       }
+
+      const candidates = ${codecCandidates};
+      let chosenCodec = candidates[0];
+      for (const c of candidates) {
+        try {
+          const support = await VideoDecoder.isConfigSupported({
+            codec: c,
+            optimizeForLatency: true,
+            hardwareAcceleration: 'prefer-hardware'
+          });
+          if (support.supported) {
+            chosenCodec = c;
+            break;
+          }
+        } catch (_) {}
+      }
+
       decoder = new VideoDecoder({
         output: (frame) => {
           if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
@@ -69,21 +100,44 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
           }
           ctx.drawImage(frame, 0, 0);
           frame.close();
+          frameCount++;
         },
-        error: (err) => console.error('Decoder-Fehler:', err)
+        error: () => {
+          waitingForKey = true;
+          requestKeyframe();
+        }
       });
+
       decoder.configure({
-        codec: '${codecString}',
+        codec: chosenCodec,
         optimizeForLatency: true,
         hardwareAcceleration: 'prefer-hardware'
       });
     }
 
+    function requestKeyframe() {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const buf = new ArrayBuffer(16);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x44); v.setUint8(1, 0x42); v.setUint8(2, 0x01); v.setUint8(3, 0x11);
+      v.setUint32(4, seq++, false);
+      v.setUint32(8, 0, false);
+      v.setUint32(12, 0, false);
+      ws.send(buf);
+    }
+
     function connect() {
+      waitingForKey = true;
       ws = new WebSocket(wsUrl);
       ws.binaryType = 'arraybuffer';
-      ws.onopen = () => { statusEl.textContent = 'Verbunden (' + location.host + ')'; };
-      ws.onclose = () => { statusEl.textContent = 'Getrennt — verbinde neu…'; setTimeout(connect, 1500); };
+      ws.onopen = () => {
+        statusEl.textContent = 'Verbunden (' + location.host + ')';
+        requestKeyframe();
+      };
+      ws.onclose = () => {
+        statusEl.textContent = 'Getrennt — verbinde neu…';
+        setTimeout(connect, 1500);
+      };
       ws.onmessage = (ev) => {
         const view = new DataView(ev.data);
         if (view.byteLength < 20 || view.getUint8(0) !== 0x44 || view.getUint8(1) !== 0x42) return;
@@ -93,12 +147,23 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
           const payloadLen = view.getUint32(12, false);
           const flags = view.getUint8(16);
           const isKey = (flags & 0x01) !== 0;
+          const isCsdOnly = (flags & 0x02) !== 0;
+          if (isCsdOnly) return;
+          if (waitingForKey) {
+            if (!isKey) return;
+            waitingForKey = false;
+          }
           const nal = new Uint8Array(ev.data, 20, payloadLen - 4);
-          decoder.decode(new EncodedVideoChunk({
-            type: isKey ? 'key' : 'delta',
-            timestamp: ptsUs,
-            data: nal
-          }));
+          try {
+            decoder.decode(new EncodedVideoChunk({
+              type: isKey ? 'key' : 'delta',
+              timestamp: ptsUs,
+              data: nal
+            }));
+          } catch (_) {
+            waitingForKey = true;
+            requestKeyframe();
+          }
         }
       };
     }
@@ -142,8 +207,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
     canvas.addEventListener('pointerup', (e) => sendTouch(2, e));
     canvas.addEventListener('pointercancel', (e) => sendTouch(3, e));
 
-    initDecoder();
-    connect();
+    initDecoder().then(connect);
   </script>
 </body>
 </html>
@@ -158,11 +222,7 @@ export function buildWebAndRootFiles(cfg: ProjectConfig): ProjectFile[] {
       content: `#!/usr/bin/env bash
 set -euo pipefail
 
-echo ">> Baue DisplayBridge Rust Core (aarch64-linux-android, Release + LTO)..."
-
-# Voraussetzungen einmalig installieren:
-#   rustup target add aarch64-linux-android
-#   cargo install cargo-ndk
+echo ">> Baue DisplayBridge Rust Core (aarch64-linux-android, Release)..."
 
 cargo ndk \\
   --target aarch64-linux-android \\
@@ -182,7 +242,7 @@ echo ">> Fertig! libdisplaybridge.so liegt in android-host und android-receiver 
       name: 'build-apks.yml',
       category: 'root',
       language: 'yaml',
-      summary: 'GitHub Actions Workflow: Baut libdisplaybridge.so + beide fertigen Android-APKs automatisch in der Cloud.',
+      summary: 'GitHub Actions Workflow: Nutzt das vorinstallierte Android SDK (ohne deprecated sdkmanager tools) und baut beide APKs.',
       content: `name: Build Android APKs (Rust + Gradle)
 
 on:
@@ -212,14 +272,14 @@ jobs:
       - name: cargo-ndk installieren
         run: cargo install cargo-ndk --locked
 
-      - name: Android SDK & NDK r27 installieren
-        uses: android-actions/setup-android@v3
-
-      - name: Android NDK & API 35 Plattform installieren
+      - name: Android NDK r27 & API 35 über vorinstalliertes SDK installieren
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_NDK_HOME=${'${ANDROID_HOME:-$ANDROID_SDK_ROOT}'}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          SDK_ROOT="\${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="\$(find "\$SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1)"
+          yes | "\$SDKMGR" --licenses > /dev/null || true
+          "\$SDKMGR" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=\$SDK_ROOT" >> "\$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=\$SDK_ROOT/ndk/27.2.12479018" >> "\$GITHUB_ENV"
 
       - name: Rust-Bibliothek (libdisplaybridge.so) für ARM64 bauen
         run: |
@@ -260,7 +320,7 @@ jobs:
       summary: 'Komplette Build- und Betriebs-Dokumentation für Pixel 9a, OnePlus Pad 3 und Browser.',
       content: `# DisplayBridge — Rust & Android Zweitbildschirm
 
-Zwei native Android-Apps mit gemeinsamem **Rust-Kern** (\`libdisplaybridge.so\`), um den zweiten Android-Bildschirm eines Smartphones (z. B. **Google Pixel 9a**) extrem effizient per **USB-C (AOA v2)** oder **lokalem Netzwerk (LAN + Browser)** an ein Android-Tablet (z. B. **OnePlus Pad 3**) oder beliebige Browser mit **vollwertiger Touch-Rückübertragung** zu senden.
+Zwei native Android-Apps mit gemeinsamem **Rust-Kern** (\`libdisplaybridge.so\`), um den zweiten Android-Bildschirm eines Smartphones (z. B. **Google Pixel 9a**) per **USB-C (AOA v2)** oder **lokalem Netzwerk (LAN + Browser)** an ein Android-Tablet (z. B. **OnePlus Pad 3**) oder beliebige Browser mit **Touch-Rückübertragung** zu senden.
 
 ## Aktuelle Projekt-Konfiguration
 - **Zielauflösung:** ${cfg.width} × ${cfg.height} px (${cfg.dpi} DPI)
@@ -269,21 +329,11 @@ Zwei native Android-Apps mit gemeinsamem **Rust-Kern** (\`libdisplaybridge.so\`)
 - **LAN Native-Port:** TCP ${cfg.lanPort} (TCP_NODELAY + mDNS)
 - **Browser HTTP/WebSocket-Port:** ${cfg.wsPort} (\`http://<smartphone-ip>:${cfg.wsPort}\`)
 
-## Fertige APKs ohne lokale Installation über GitHub Actions bauen
-1. Neues Repository auf GitHub anlegen (privat oder öffentlich).
-2. Alle Dateien aus diesem Ordner inkl. \`.github/workflows/build-apks.yml\` hochladen/pushen.
-3. Im GitHub-Repository oben auf den Tab **Actions** klicken → Workflow **Build Android APKs (Rust + Gradle)** öffnen.
-4. Nach ca. 3–5 Minuten unter **Artifacts** die beiden fertigen APKs herunterladen:
-   - \`DisplayBridge-Host-Pixel9a-APK\` (für das Pixel 9a)
-   - \`DisplayBridge-Receiver-Tablet-APK\` (für das OnePlus Pad 3)
-
-## Lokaler Schnellstart (optional)
-\`\`\`bash
-rustup target add aarch64-linux-android
-cargo install cargo-ndk
-chmod +x scripts/build-rust-android.sh
-./scripts/build-rust-android.sh
-\`\`\`
+## Fertige APKs über GitHub Actions
+1. Repository auf GitHub öffnen → Tab **Actions** → Workflow **Build Android APKs (Rust + Gradle)**.
+2. Unter **Artifacts** beide APKs herunterladen:
+   - \`DisplayBridge-Host-Pixel9a-APK\` (Smartphone)
+   - \`DisplayBridge-Receiver-Tablet-APK\` (Tablet)
 `,
     },
   ];

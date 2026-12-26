@@ -4,24 +4,18 @@ import android.content.Context
 import android.view.MotionEvent
 import android.view.SurfaceView
 
-/**
- * Fullscreen SurfaceView auf dem OnePlus Pad 3.
- * Normalisiert alle Finger-, Stylus- und Maus-Koordinaten exakt auf 0..65535
- * (inklusive Letterbox-Kompensation) und übergibt sie direkt an den Rust-Rückkanal.
- */
 class TouchBackchannelView(
     context: Context,
     private val onTouchPacket: (action: Int, pointerId: Int, toolType: Int, nx: Int, ny: Int, pressure: Int) -> Unit
 ) : SurfaceView(context) {
 
-    var remoteAspectRatio: Float = 2400.toFloat() / 1714.toFloat()
+    var remoteAspectRatio: Float = 1920.toFloat() / 1200.toFloat()
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val viewW = width.toFloat().coerceAtLeast(1f)
         val viewH = height.toFloat().coerceAtLeast(1f)
         val viewRatio = viewW / viewH
 
-        // Exakte Berechnung der aktiven Video-Fläche (Letterboxing/Pillarboxing)
         val contentW: Float
         val contentH: Float
         val offsetX: Float

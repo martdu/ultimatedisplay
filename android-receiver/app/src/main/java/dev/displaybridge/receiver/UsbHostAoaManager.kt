@@ -5,11 +5,6 @@ import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
 
-/**
- * Implementiert das Android Open Accessory (AOA v2) Host-Protokoll auf dem Tablet.
- * Vorteil: Funktioniert mit jedem Standard-USB-C-zu-USB-C-Kabel ohne ADB, ohne Root
- * und ohne USB-Debugging — bis zu 3+ Gbps über USB 3.2 Gen 1.
- */
 class UsbHostAoaManager(private val usbManager: UsbManager) {
 
     companion object {
@@ -49,7 +44,6 @@ class UsbHostAoaManager(private val usbManager: UsbManager) {
             sendAoaString(conn, 4, URI)
             sendAoaString(conn, 5, SERIAL)
 
-            // Smartphone trennt sich kurz und meldet sich mit AOA PID 0x2D00/0x2D01 neu an
             val started = conn.controlTransfer(
                 UsbConstants.USB_DIR_OUT or UsbConstants.USB_TYPE_VENDOR,
                 AOA_START_ACCESSORY,

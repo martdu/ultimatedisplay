@@ -10,10 +10,10 @@ android {
 
     defaultConfig {
         applicationId = "dev.displaybridge.host"
-        minSdk = 31 // Android 12+ (optimal: Android 15/16 auf Pixel 9a)
+        minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -47,7 +47,4 @@ dependencies {
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1")
-    // Optional für Zero-Latency Multi-Touch-Injection ohne Root auf Sekundär-Display:
-    implementation("dev.rikka.shizuku:api:13.1.5")
-    implementation("dev.rikka.shizuku:provider:13.1.5")
 }

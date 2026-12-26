@@ -7,7 +7,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message;
 
-/// Eingebetteter Single-File Browser-Client — direkt vom Smartphone im lokalen WLAN abrufbar.
 const EMBEDDED_WEB_CLIENT: &str = include_str!("../../../web-client/index.html");
 
 pub async fn start_lan_servers(
@@ -16,7 +15,7 @@ pub async fn start_lan_servers(
     device_name: &str,
     hub: StreamHub,
 ) -> std::io::Result<()> {
-    // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch findet
+    // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch im WLAN findet
     if let Ok(mdns) = ServiceDaemon::new() {
         let service_type = "_displaybridge._tcp.local.";
         let host_label = format!("{}.local.", device_name.replace(' ', "-"));
@@ -39,7 +38,7 @@ pub async fn start_lan_servers(
     let hub_native = hub.clone();
     tokio::spawn(async move {
         while let Ok((stream, _addr)) = native_listener.accept().await {
-            let _ = stream.set_nodelay(true); // Nagle aus -> sofortige Zustellung
+            let _ = stream.set_nodelay(true);
             let client_hub = hub_native.clone();
             tokio::spawn(handle_native_client(stream, client_hub));
         }
@@ -62,9 +61,21 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
     let (mut reader, mut writer) = stream.into_split();
     let mut video_rx = hub.video_tx.subscribe();
     let input_tx = hub.input_tx.clone();
+    let initial_csd = hub.get_framed_csd();
+    let initial_kf = hub.get_last_keyframe();
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let tx_task = tokio::spawn(async move {
+        if let Some(csd) = initial_csd {
+            if writer.write_all(&csd).await.is_err() {
+                return;
+            }
+        }
+        if let Some(kf) = initial_kf {
+            if writer.write_all(&kf).await.is_err() {
+                return;
+            }
+        }
         while let Ok(frame) = video_rx.recv().await {
             if writer.write_all(&frame).await.is_err() {
                 break;
@@ -88,7 +99,6 @@ async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
 }
 
 async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
-    // Erste Bytes ansehen: WebSocket-Upgrade oder normaler HTTP-GET für index.html?
     let mut peek_buf = [0u8; 512];
     let Ok(n) = stream.peek(&mut peek_buf).await else {
         return;
@@ -112,9 +122,16 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut video_rx = hub.video_tx.subscribe();
     let input_tx = hub.input_tx.clone();
+    let initial_kf = hub.get_last_keyframe();
     let _ = input_tx.send(InputCommand::RequestKeyframe);
 
     let send_loop = tokio::spawn(async move {
+        // Sofort letztes Self-Contained Keyframe ([SPS][PPS][IDR]) senden -> kein schwarzer Bildschirm!
+        if let Some(kf) = initial_kf {
+            if ws_tx.send(Message::Binary(kf)).await.is_err() {
+                return;
+            }
+        }
         while let Ok(frame) = video_rx.recv().await {
             if ws_tx.send(Message::Binary(frame)).await.is_err() {
                 break;

@@ -27,14 +27,14 @@ jobs:
       - name: cargo-ndk installieren
         run: cargo install cargo-ndk --locked
 
-      - name: Android SDK & NDK r27 installieren
-        uses: android-actions/setup-android@v3
-
-      - name: Android NDK & API 35 Plattform installieren
+      - name: Android NDK r27 & API 35 über vorinstalliertes SDK installieren
         run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME:-$ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager | head -n 1)"
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
       - name: Rust-Bibliothek (libdisplaybridge.so) für ARM64 bauen
         run: |
