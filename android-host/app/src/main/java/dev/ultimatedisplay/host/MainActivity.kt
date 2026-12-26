@@ -31,6 +31,14 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (HostStreamService.isRunning) {
+            HostStreamService.attachUsbNow()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -61,7 +69,7 @@ class MainActivity : ComponentActivity() {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v${info.versionName} (Build ${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v2.0.1"
+            "v2.2.0"
         }
 
         setContent {
@@ -70,6 +78,10 @@ class MainActivity : ComponentActivity() {
             var running by remember { mutableStateOf(HostStreamService.isRunning) }
             var daemonConnected by remember { mutableStateOf(HostStreamService.daemonConnected) }
             var usbAttached by remember { mutableStateOf(HostStreamService.usbAttached) }
+            var lanClients by remember { mutableStateOf(HostStreamService.lanClientCount) }
+            var webClients by remember { mutableStateOf(HostStreamService.webClientCount) }
+            var overlayVisible by remember { mutableStateOf(HostStreamService.overlayVisible) }
+            var transportSummary by remember { mutableStateOf(HostStreamService.buildActiveTransportSummary()) }
             var sentFrames by remember { mutableStateOf(0L) }
             var jpegFrames by remember { mutableStateOf(0L) }
             var wantsJpeg by remember { mutableStateOf(false) }
@@ -96,6 +108,10 @@ class MainActivity : ComponentActivity() {
                     running = HostStreamService.isRunning
                     daemonConnected = HostStreamService.daemonConnected
                     usbAttached = HostStreamService.usbAttached
+                    lanClients = HostStreamService.lanClientCount
+                    webClients = HostStreamService.webClientCount
+                    overlayVisible = HostStreamService.overlayVisible
+                    transportSummary = HostStreamService.buildActiveTransportSummary()
                     sentFrames = HostStreamService.sentFrames.get()
                     jpegFrames = HostStreamService.jpegFrames.get()
                     wantsJpeg = HostStreamService.wantsJpegMode
@@ -154,27 +170,61 @@ class MainActivity : ComponentActivity() {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(
                                 modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                // Klare Live-Verbindungsanzeige (USB-C vs. WLAN)
+                                val hasClient = usbAttached || lanClients > 0 || webClients > 0
                                 Text(
-                                    text = "Browser im WLAN öffnen:",
-                                    style = MaterialTheme.typography.labelLarge
+                                    text = (if (hasClient) "● " else "○ ") + transportSummary,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (hasClient)
+                                        MaterialTheme.colorScheme.primary
+                                    else
+                                        MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+
+                                HorizontalDivider()
+
+                                // Desktop-Overlay direkt auf dem Handy ein- & ausblenden
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                        Text(
+                                            text = "Desktop-Overlay auf Handy",
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            text = if (overlayVisible)
+                                                "Eingeblendet (Vorschau auf dem Smartphone)"
+                                            else
+                                                "Ausgeblendet — Handy normal nutzbar",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = overlayVisible,
+                                        onCheckedChange = { checked ->
+                                            overlayVisible = checked
+                                            HostStreamService.setOverlayVisibleFromHost(checked)
+                                        }
+                                    )
+                                }
+
+                                HorizontalDivider()
+
                                 Text(
-                                    text = "http://$localIp:8765",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Text(
-                                    text = "Tablet-App (LAN): $localIp:8764 · USB-C: " +
-                                        if (usbAttached) "Verbunden" else "Bereit",
+                                    text = "Browser: http://$localIp:8765  ·  App: $localIp:8764",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(
-                                    text = "Aktive Auflösung: $activeResText (auch direkt am Client änderbar)",
+                                    text = "Auflösung: $activeResText (auch am Client änderbar)",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
-                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 Text(
                                     text = "Status: $statusText",
                                     style = MaterialTheme.typography.bodySmall,
@@ -185,8 +235,8 @@ class MainActivity : ComponentActivity() {
                                 )
                                 if (running) {
                                     Text(
-                                        text = "$sentFrames Frames gesendet ($jpegFrames JPEG) · Modus: " +
-                                            if (wantsJpeg) "HTTP-Browser (Full-Res JPEG)" else "Hardware H264 (USB-C / Tablet)",
+                                        text = "$sentFrames Frames ($jpegFrames JPEG) · " +
+                                            if (wantsJpeg) "Full-Res JPEG" else "Hardware H264",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }

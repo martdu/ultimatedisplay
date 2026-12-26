@@ -56,7 +56,24 @@ pub async fn start_lan_servers(
     Ok(())
 }
 
+struct LanClientGuard(StreamHub);
+impl Drop for LanClientGuard {
+    fn drop(&mut self) {
+        self.0.dec_lan_clients();
+    }
+}
+
+struct WebClientGuard(StreamHub);
+impl Drop for WebClientGuard {
+    fn drop(&mut self) {
+        self.0.dec_web_clients();
+    }
+}
+
 async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
+    hub.inc_lan_clients();
+    let _guard = LanClientGuard(hub.clone());
+
     let (mut reader, mut writer) = stream.into_split();
     let mut video_rx = hub.video_tx.subscribe();
     let input_tx = hub.input_tx.clone();
@@ -155,6 +172,9 @@ async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
     let Ok(ws_stream) = tokio_tungstenite::accept_async(stream).await else {
         return;
     };
+
+    hub.inc_web_clients();
+    let _guard = WebClientGuard(hub.clone());
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
     let mut video_rx = hub.video_tx.subscribe();

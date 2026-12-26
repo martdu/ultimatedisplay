@@ -221,6 +221,7 @@ class LocalAdbManager private constructor(appContext: Context) : AbsAdbConnectio
         height: Int,
         dpi: Int,
         ipcPort: Int,
+        showOverlay: Boolean = false,
         manualConnectPort: Int? = null,
         onStatus: (String) -> Unit
     ): Result<Unit> {
@@ -236,7 +237,8 @@ class LocalAdbManager private constructor(appContext: Context) : AbsAdbConnectio
             onStatus("Starte Android Desktop-Daemon (Shell)…")
 
             val apkPath = context.applicationInfo.sourceDir
-            val cmd = "CLASSPATH=\"$apkPath\" app_process / dev.ultimatedisplay.host.ShellDesktopDaemon $width $height $dpi $ipcPort"
+            val overlayArg = if (showOverlay) "1" else "0"
+            val cmd = "CLASSPATH=\"$apkPath\" app_process / dev.ultimatedisplay.host.ShellDesktopDaemon $width $height $dpi $ipcPort $overlayArg"
             val stream = openStream("shell:$cmd")
             activeDaemonStream = stream
 

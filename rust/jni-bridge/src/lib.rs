@@ -144,6 +144,18 @@ pub extern "system" fn Java_dev_ultimatedisplay_host_NativeBridge_startHostEngin
                             ],
                         );
                     }
+                    InputCommand::TransportStatus { usb_active, lan_clients, web_clients } => {
+                        let _ = thread_env.call_method(
+                            cb_ref.as_obj(),
+                            "onTransportStatus",
+                            "(ZII)V",
+                            &[
+                                JValue::Bool(if usb_active { 1 } else { 0 }),
+                                JValue::Int(lan_clients as jint),
+                                JValue::Int(web_clients as jint),
+                            ],
+                        );
+                    }
                     InputCommand::Key { .. } => {}
                 }
             }

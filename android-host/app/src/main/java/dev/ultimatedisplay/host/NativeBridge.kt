@@ -23,6 +23,7 @@ interface RemoteInputCallback {
         quality: Int,
         bitrateMbps: Int
     )
+    fun onTransportStatus(usbActive: Boolean, lanClients: Int, webClients: Int)
 }
 
 object NativeBridge {

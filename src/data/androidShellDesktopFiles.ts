@@ -243,6 +243,7 @@ class LocalAdbManager private constructor(appContext: Context) : AbsAdbConnectio
         height: Int,
         dpi: Int,
         ipcPort: Int,
+        showOverlay: Boolean = false,
         manualConnectPort: Int? = null,
         onStatus: (String) -> Unit
     ): Result<Unit> {
@@ -258,7 +259,8 @@ class LocalAdbManager private constructor(appContext: Context) : AbsAdbConnectio
             onStatus("Starte Android Desktop-Daemon (Shell)…")
 
             val apkPath = context.applicationInfo.sourceDir
-            val cmd = "CLASSPATH=\\"$apkPath\\" app_process / ${pkg}.ShellDesktopDaemon $width $height $dpi $ipcPort"
+            val overlayArg = if (showOverlay) "1" else "0"
+            val cmd = "CLASSPATH=\\"$apkPath\\" app_process / ${pkg}.ShellDesktopDaemon $width $height $dpi $ipcPort $overlayArg"
             val stream = openStream("shell:$cmd")
             activeDaemonStream = stream
 
@@ -637,11 +639,25 @@ object ShellDesktopDaemon {
     const val CMD_KEYFRAME = 4
     const val CMD_SHUTDOWN = 5
     const val CMD_RECONFIG = 6
+    const val CMD_SET_OVERLAY = 7
+
+    private const val VD_FLAG_PUBLIC = 1 shl 0
+    private const val VD_FLAG_OWN_CONTENT_ONLY = 1 shl 3
+    private const val VD_FLAG_SUPPORTS_TOUCH = 1 shl 6
+    private const val VD_FLAG_ROTATES_WITH_CONTENT = 1 shl 7
+    private const val VD_FLAG_DESTROY_CONTENT_ON_REMOVAL = 1 shl 8
+    private const val VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS = 1 shl 9
+    private const val VD_FLAG_TRUSTED = 1 shl 10
+    private const val VD_FLAG_OWN_DISPLAY_GROUP = 1 shl 11
+    private const val VD_FLAG_ALWAYS_UNLOCKED = 1 shl 12
+    private const val VD_FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
+    private const val VD_FLAG_OWN_FOCUS = 1 shl 14
 
     private val running = AtomicBoolean(true)
     private val jpegMode = AtomicBoolean(false)
     private val framesSent = AtomicBoolean(false)
     private val fallbackActive = AtomicBoolean(false)
+    private val overlayVisible = AtomicBoolean(false)
     private val captureGen = AtomicInteger(0)
     private val writeLock = Any()
     private val captureLock = Any()
@@ -651,6 +667,7 @@ object ShellDesktopDaemon {
     private var encoderSurface: Surface? = null
     private var imageReader: ImageReader? = null
     private var mirrorVirtualDisplay: VirtualDisplay? = null
+    private var headlessDesktopDisplay: VirtualDisplay? = null
     private var desktopDisplayId: Int = -1
     private var createdOverlayDisplay = false
 
@@ -677,6 +694,8 @@ object ShellDesktopDaemon {
         capHeight = args.getOrNull(1)?.toIntOrNull() ?: ${cfg.height}
         capDpi = args.getOrNull(2)?.toIntOrNull() ?: ${cfg.dpi}
         val ipcPort = args.getOrNull(3)?.toIntOrNull() ?: 18765
+        val startWithOverlay = args.getOrNull(4) == "1"
+        overlayVisible.set(startWithOverlay)
 
         Looper.prepareMainLooper()
         Runtime.getRuntime().addShutdownHook(Thread { cleanup() })
@@ -699,26 +718,7 @@ object ShellDesktopDaemon {
             execCmd("settings put global enable_freeform_support 1")
             execCmd("settings put global enable_non_resizable_multi_window 1")
 
-            // 2. Vorhandenes externes Display suchen oder echtes System-Zweitdisplay starten
-            val existingDisplays = getDisplayIds().filter { it != Display.DEFAULT_DISPLAY }
-            if (existingDisplays.isNotEmpty()) {
-                desktopDisplayId = existingDisplays.last()
-                sendStatus("Externes Display #\${desktopDisplayId} erkannt")
-            } else {
-                sendStatus("Starte echten Android-Desktop (\${capWidth}x\${capHeight}/\${capDpi})…")
-                createdOverlayDisplay = true
-                execCmd("settings put global overlay_display_devices \${capWidth}x\${capHeight}/\${capDpi}")
-                desktopDisplayId = waitForSecondaryDisplay(4500L)
-            }
-
-            if (desktopDisplayId <= 0) {
-                sendStatus("FEHLER: Sekundär-Display konnte nicht erstellt werden.")
-                return
-            }
-
-            sendStatus("Android-Desktop aktiv: \${capWidth}x\${capHeight} @ \${capDpi} DPI (Display #\${desktopDisplayId})")
-
-            // 3. Dedicated Capture-Threads initialisieren
+            // 2. Dedicated Capture-Threads initialisieren
             val encoderThread = HandlerThread("ud-shell-enc").apply { start() }
             val encoderHandler = Handler(encoderThread.looper)
             val jpegThread = HandlerThread("ud-shell-jpg").apply { start() }
@@ -726,13 +726,13 @@ object ShellDesktopDaemon {
             sharedEncoderHandler = encoderHandler
             sharedJpegHandler = jpegHandler
 
-            // 4. Input- & Steuer-Rückkanal vom Rust-Hub starten
+            // 3. Input- & Steuer-Rückkanal vom Rust-Hub starten
             val cmdThread = Thread({ readCommandsLoop(inStream) }, "ud-daemon-cmd")
             cmdThread.isDaemon = true
             cmdThread.start()
 
-            // 5. Mirror-Capture von desktopDisplayId starten (Hardware H.264 + Full-Res 60fps JPEG)
-            launchCapturePipeline(desktopDisplayId, encoderHandler, jpegHandler)
+            // 4. Desktop-Display starten (standardmäßig OHNE Overlay auf dem Handy!)
+            startDesktopSession(showOverlay = startWithOverlay, encoderHandler = encoderHandler, jpegHandler = jpegHandler)
             Looper.loop()
         } catch (t: Throwable) {
             sendStatus("Daemon-Fehler: \${t.javaClass.simpleName}: \${t.message}")
@@ -786,6 +786,176 @@ object ShellDesktopDaemon {
         }
     }
 
+    private fun prepareInitialSurface(encoderHandler: Handler, jpegHandler: Handler): Surface {
+        return if (jpegMode.get()) {
+            ensureImageReader(jpegHandler).surface
+        } else {
+            try {
+                val mc = createEncoder(encoderHandler)
+                codec = mc
+                mc.createInputSurface().also { encoderSurface = it }
+            } catch (_: Throwable) {
+                jpegMode.set(true)
+                ensureImageReader(jpegHandler).surface
+            }
+        }
+    }
+
+    private fun startDesktopSession(
+        showOverlay: Boolean,
+        encoderHandler: Handler,
+        jpegHandler: Handler
+    ) {
+        overlayVisible.set(showOverlay)
+        captureGen.incrementAndGet()
+        releaseCaptureResources()
+
+        if (!showOverlay) {
+            if (createdOverlayDisplay) {
+                createdOverlayDisplay = false
+                execCmd("settings put global overlay_display_devices none")
+                Thread.sleep(250L)
+            }
+            sendStatus("Starte unsichtbaren Android-Desktop (\${capWidth}x\${capHeight}/\${capDpi})…")
+            val headlessStarted = startHeadlessDesktopPipeline(encoderHandler, jpegHandler)
+            if (headlessStarted) {
+                return
+            }
+            sendStatus("Headless-Modus blockiert — nutze Overlay-Vorschau…")
+            overlayVisible.set(true)
+        }
+
+        // Sichtbarer Overlay-Desktop-Modus (overlay_display_devices)
+        val oldId = desktopDisplayId
+        createdOverlayDisplay = true
+        execCmd("settings put global overlay_display_devices \${capWidth}x\${capHeight}/\${capDpi},own_content_only,should_show_system_decorations")
+        val newId = waitForSecondaryDisplayAfter(oldId, 4500L)
+        if (newId <= 0) {
+            sendStatus("FEHLER: Sekundär-Display konnte nicht erstellt werden.")
+            return
+        }
+        desktopDisplayId = newId
+        sendStatus("Desktop aktiv (Overlay sichtbar): \${capWidth}x\${capHeight} @ \${capDpi} DPI (Display #$desktopDisplayId)")
+        launchCapturePipeline(desktopDisplayId, encoderHandler, jpegHandler)
+    }
+
+    private fun startHeadlessDesktopPipeline(
+        encoderHandler: Handler,
+        jpegHandler: Handler
+    ): Boolean {
+        val myGen = captureGen.incrementAndGet()
+        framesSent.set(false)
+        fallbackActive.set(false)
+
+        val surface = synchronized(captureLock) {
+            prepareInitialSurface(encoderHandler, jpegHandler)
+        }
+        val vd = createHeadlessDesktopVirtualDisplay(surface) ?: return false
+        synchronized(captureLock) {
+            headlessDesktopDisplay = vd
+        }
+        val id = try {
+            vd.display?.displayId ?: -1
+        } catch (_: Throwable) {
+            -1
+        }
+        if (id <= 0) {
+            releaseCaptureResources()
+            return false
+        }
+        desktopDisplayId = id
+        sendStatus("Desktop aktiv (Handy frei · kein Overlay): \${capWidth}x\${capHeight} @ \${capDpi} DPI (Display #$id)")
+
+        // Desktop-Home auf das unsichtbare Zweitdisplay starten, damit Taskleiste & Hintergrund sofort erscheinen
+        Thread({
+            try {
+                Thread.sleep(250L)
+                execCmd("am start -a android.intent.action.MAIN -c android.intent.category.HOME --display $id")
+            } catch (_: Throwable) {
+            }
+        }, "ud-home-boot").apply { isDaemon = true; start() }
+
+        // Falls nach 2.5s kein Frame ankommt (z.B. GPU-Surface-Rebind nötig), Surface kurz neu anbinden
+        jpegHandler.postDelayed({
+            if (running.get() && captureGen.get() == myGen && !framesSent.get()) {
+                synchronized(captureLock) {
+                    try {
+                        val activeVd = headlessDesktopDisplay ?: return@postDelayed
+                        val surf = if (jpegMode.get()) imageReader?.surface else encoderSurface
+                        if (surf != null) {
+                            activeVd.surface = null
+                            activeVd.surface = surf
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
+        }, 600L)
+        return true
+    }
+
+    private fun createHeadlessDesktopVirtualDisplay(surface: Surface): VirtualDisplay? {
+        val baseFlags = VD_FLAG_PUBLIC or
+            VD_FLAG_OWN_CONTENT_ONLY or
+            VD_FLAG_SUPPORTS_TOUCH or
+            VD_FLAG_ROTATES_WITH_CONTENT or
+            VD_FLAG_DESTROY_CONTENT_ON_REMOVAL
+        val flagCandidates = intArrayOf(
+            baseFlags or VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or VD_FLAG_TRUSTED or VD_FLAG_OWN_DISPLAY_GROUP or VD_FLAG_ALWAYS_UNLOCKED or VD_FLAG_TOUCH_FEEDBACK_DISABLED or VD_FLAG_OWN_FOCUS,
+            baseFlags or VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or VD_FLAG_TRUSTED or VD_FLAG_ALWAYS_UNLOCKED,
+            baseFlags or VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS or VD_FLAG_TRUSTED,
+            baseFlags or VD_FLAG_SHOULD_SHOW_SYSTEM_DECORATIONS,
+            baseFlags
+        )
+
+        return try {
+            val builderCls = Class.forName("android.hardware.display.VirtualDisplayConfig\\$Builder")
+            val ctor = builderCls.getConstructor(
+                String::class.java,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType,
+                Int::class.javaPrimitiveType
+            )
+            val dmgCls = Class.forName("android.hardware.display.DisplayManagerGlobal")
+            val dmg = dmgCls.getMethod("getInstance").invoke(null)
+            val configCls = Class.forName("android.hardware.display.VirtualDisplayConfig")
+            val shellCtx = ShellContext()
+
+            for (flags in flagCandidates) {
+                try {
+                    val builder = ctor.newInstance("UltimateDisplay-Desktop", capWidth, capHeight, capDpi)
+                    builderCls.getMethod("setSurface", Surface::class.java).invoke(builder, surface)
+                    builderCls.getMethod("setFlags", Int::class.javaPrimitiveType).invoke(builder, flags)
+                    val config = builderCls.getMethod("build").invoke(builder)
+
+                    for (m in dmgCls.declaredMethods) {
+                        if (m.name != "createVirtualDisplay") continue
+                        val p = m.parameterTypes
+                        if (!p.contains(configCls)) continue
+                        m.isAccessible = true
+                        val args = arrayOfNulls<Any>(p.size)
+                        for (i in p.indices) {
+                            args[i] = when {
+                                p[i] == configCls -> config
+                                p[i] == Context::class.java -> shellCtx
+                                else -> null
+                            }
+                        }
+                        val res = m.invoke(dmg, *args)
+                        if (res is VirtualDisplay) {
+                            return res
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Nächstes Flag-Profil versuchen (Android 15/16 Security-Kaskade)
+                }
+            }
+            null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
     private fun releaseCaptureResources() {
         synchronized(captureLock) {
             try {
@@ -793,6 +963,11 @@ object ShellDesktopDaemon {
             } catch (_: Throwable) {
             }
             mirrorVirtualDisplay = null
+            try {
+                headlessDesktopDisplay?.release()
+            } catch (_: Throwable) {
+            }
+            headlessDesktopDisplay = null
             try {
                 imageReader?.close()
             } catch (_: Throwable) {
@@ -810,6 +985,13 @@ object ShellDesktopDaemon {
             }
             encoderSurface = null
         }
+    }
+
+    private fun handleSetOverlayVisible(visible: Boolean) {
+        if (overlayVisible.get() == visible && desktopDisplayId > 0) return
+        val encH = sharedEncoderHandler ?: return
+        val jpgH = sharedJpegHandler ?: return
+        startDesktopSession(showOverlay = visible, encoderHandler = encH, jpegHandler = jpgH)
     }
 
     private fun handleReconfig(
@@ -854,18 +1036,24 @@ object ShellDesktopDaemon {
 
         val encH = sharedEncoderHandler ?: return
         val jpgH = sharedJpegHandler ?: return
-        val oldDisplayId = desktopDisplayId
 
         sendStatus("Ändere Desktop-Auflösung auf \${newW}x\${newH} @ \${newDpi} DPI…")
-        captureGen.incrementAndGet()
-        releaseCaptureResources()
-
         capWidth = newW
         capHeight = newH
         capDpi = newDpi
 
+        if (!overlayVisible.get() && headlessDesktopDisplay != null) {
+            // Im Headless-Modus Display-Geometrie direkt & sauber neu starten (ohne Overlay!)
+            startDesktopSession(showOverlay = false, encoderHandler = encH, jpegHandler = jpgH)
+            return
+        }
+
+        val oldDisplayId = desktopDisplayId
+        captureGen.incrementAndGet()
+        releaseCaptureResources()
+
         if (createdOverlayDisplay) {
-            execCmd("settings put global overlay_display_devices \${capWidth}x\${capHeight}/\${capDpi}")
+            execCmd("settings put global overlay_display_devices \${capWidth}x\${capHeight}/\${capDpi},own_content_only,should_show_system_decorations")
             val nextId = waitForSecondaryDisplayAfter(oldDisplayId, 4000L)
             if (nextId > 0) {
                 desktopDisplayId = nextId
@@ -1230,10 +1418,11 @@ object ShellDesktopDaemon {
                     CMD_SET_JPEG -> {
                         val enabled = inStream.readUnsignedByte() != 0
                         jpegMode.set(enabled)
-                        val vd = mirrorVirtualDisplay
-                        if (vd != null) {
+                        val activeVd = headlessDesktopDisplay ?: mirrorVirtualDisplay
+                        if (activeVd != null) {
                             jpgHandler.post {
                                 synchronized(captureLock) {
+                                    val vd = headlessDesktopDisplay ?: mirrorVirtualDisplay ?: return@post
                                     try {
                                         val targetSurface: Surface? = if (enabled) {
                                             ensureImageReader(sharedJpegHandler ?: jpgHandler).surface
@@ -1284,6 +1473,10 @@ object ShellDesktopDaemon {
                         val rq = inStream.readInt()
                         val rbr = inStream.readInt()
                         handleReconfig(rw, rh, rdpi, rfps, rq, rbr)
+                    }
+                    CMD_SET_OVERLAY -> {
+                        val show = inStream.readUnsignedByte() != 0
+                        handleSetOverlayVisible(show)
                     }
                     CMD_SHUTDOWN -> {
                         running.set(false)

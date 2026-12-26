@@ -8,7 +8,13 @@
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body { background: #090d14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
     header { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 8px 14px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 12px; flex-wrap: wrap; }
+    header.hidden { display: none; }
     .meta { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
+    .transport-pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px; border-radius: 999px; background: rgba(14, 165, 233, 0.16); border: 1px solid rgba(56, 189, 248, 0.45); color: #e0f2fe; font-weight: 600; font-size: 11px; }
+    .transport-dot { width: 7px; height: 7px; border-radius: 50%; background: #38bdf8; display: inline-block; }
+    #miniPill { position: absolute; top: 10px; right: 10px; z-index: 20; display: none; align-items: center; gap: 6px; padding: 5px 10px; border-radius: 999px; background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(255, 255, 255, 0.22); color: #f8fafc; font-size: 12px; cursor: pointer; opacity: 0.55; transition: opacity 0.2s; }
+    #miniPill:hover { opacity: 1; }
+    #miniPill.show { display: inline-flex; }
     .controls { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
     button, select, input { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 5px 9px; border-radius: 6px; font-size: 12px; }
     button { cursor: pointer; }
@@ -26,9 +32,10 @@
   </style>
 </head>
 <body>
-  <header>
+  <header id="topBar">
     <div class="meta">
-      <strong>UltimateDisplay v2.1.0</strong>
+      <strong>UltimateDisplay v2.2.0</strong>
+      <span class="transport-pill" title="Browser-Verbindung über lokales Netzwerk"><span class="transport-dot"></span>WLAN · Browser</span>
       <span id="status">Verbinde…</span>
       <span id="resBadge" style="color:#38bdf8;font-family:monospace;">—</span>
       <span id="mode" style="color:#60a5fa;font-family:monospace;"></span>
@@ -65,13 +72,17 @@
       <button onclick="sendNav(2)">Home</button>
       <button onclick="sendNav(3)">Übersicht</button>
       <button onclick="toggleFullscreen()">Vollbild</button>
+      <button onclick="setToolbarVisible(false)" title="Leiste ausblenden">▴</button>
     </div>
   </header>
   <main id="stage">
+    <button id="miniPill" onclick="setToolbarVisible(true)" title="Leiste einblenden">
+      <span class="transport-dot"></span><span>WLAN ▾</span>
+    </button>
     <canvas id="screen" width="1920" height="1200"></canvas>
     <div id="waiting">
       <div id="waitTitle" style="font-size:16px;font-weight:600;">Warte auf Android-Desktop vom Smartphone…</div>
-      <small id="waitHint">Öffne UltimateDisplay Host (v2.1.0) auf dem Smartphone, tippe auf „Echten Android-Desktop starten“ und wähle oben bei Bedarf deine Wunsch-Auflösung.</small>
+      <small id="waitHint">Öffne UltimateDisplay Host (v2.2.0) auf dem Smartphone, tippe auf „Echten Android-Desktop starten“ und wähle oben bei Bedarf deine Wunsch-Auflösung.</small>
     </div>
   </main>
 
@@ -222,6 +233,11 @@
       } else {
         document.exitFullscreen().catch(() => {});
       }
+    }
+
+    function setToolbarVisible(visible) {
+      document.getElementById('topBar').classList.toggle('hidden', !visible);
+      document.getElementById('miniPill').classList.toggle('show', !visible);
     }
 
     resPresetEl.addEventListener('change', () => {

@@ -37,10 +37,14 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == ACTION_USB_PERMISSION ||
-                intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED
-            ) {
-                attachUsbAccessoryIfPresent()
+            when (intent.action) {
+                ACTION_USB_PERMISSION, UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                    attachUsbAccessoryIfPresent()
+                }
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
+                    usbAttached = false
+                    updateForegroundNotification()
+                }
             }
         }
     }
@@ -49,7 +53,10 @@ class HostStreamService : Service(), RemoteInputCallback {
         super.onCreate()
         serviceRunning.set(true)
         isRunning = true
+        activeInstance = this
         daemonConnected = false
+        lanClientCount = 0
+        webClientCount = 0
         desktopStatus = "Starte Streaming-Hub…"
         sentFrames.set(0)
         jpegFrames.set(0)
@@ -67,6 +74,7 @@ class HostStreamService : Service(), RemoteInputCallback {
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
         }
         registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
         usbReceiverRegistered = true
@@ -77,6 +85,18 @@ class HostStreamService : Service(), RemoteInputCallback {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_TOGGLE_OVERLAY -> {
+                val nextVisible = !overlayVisible
+                setOverlayVisibleInternal(nextVisible)
+                return START_STICKY
+            }
+            ACTION_ATTACH_USB -> {
+                attachUsbAccessoryIfPresent()
+                return START_STICKY
+            }
+        }
+
         val manualPort = intent?.getIntExtra("manual_connect_port", -1)?.takeIf { it > 0 }
         val startW = intent?.getIntExtra("width", activeWidth)?.takeIf { it >= 800 } ?: activeWidth
         val startH = intent?.getIntExtra("height", activeHeight)?.takeIf { it >= 600 } ?: activeHeight
@@ -94,6 +114,7 @@ class HostStreamService : Service(), RemoteInputCallback {
                     height = startH,
                     dpi = startDpi,
                     ipcPort = IPC_PORT,
+                    showOverlay = overlayVisible,
                     manualConnectPort = manualPort
                 ) { line ->
                     desktopStatus = line
@@ -211,16 +232,18 @@ class HostStreamService : Service(), RemoteInputCallback {
         }
     }
 
-    private fun attachUsbAccessoryIfPresent() {
+    internal fun attachUsbAccessoryIfPresent() {
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
         val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: run {
             usbAttached = false
+            updateForegroundNotification()
             return
         }
         if (usbManager.hasPermission(accessory)) {
             val pfd = usbManager.openAccessory(accessory) ?: return
             NativeBridge.attachUsbFd(pfd.detachFd())
             usbAttached = true
+            updateForegroundNotification()
         } else {
             val permIntent = PendingIntent.getBroadcast(
                 this,
@@ -313,6 +336,33 @@ class HostStreamService : Service(), RemoteInputCallback {
         }
     }
 
+    override fun onTransportStatus(usbActive: Boolean, lanClients: Int, webClients: Int) {
+        usbAttached = usbActive
+        lanClientCount = lanClients
+        webClientCount = webClients
+        updateForegroundNotification()
+    }
+
+    internal fun setOverlayVisibleInternal(visible: Boolean) {
+        overlayVisible = visible
+        if (daemonConnected) {
+            sendDaemonSetOverlay(visible)
+        }
+        updateForegroundNotification()
+    }
+
+    private fun sendDaemonSetOverlay(visible: Boolean) {
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_SET_OVERLAY)
+                out.writeByte(if (visible) 1 else 0)
+                out.flush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun sendDaemonSetJpeg(enabled: Boolean) {
         synchronized(daemonWriteLock) {
             val out = daemonCmdOut ?: return
@@ -355,6 +405,8 @@ class HostStreamService : Service(), RemoteInputCallback {
         isRunning = false
         daemonConnected = false
         usbAttached = false
+        lanClientCount = 0
+        webClientCount = 0
         desktopStatus = "Gestoppt"
 
         synchronized(daemonWriteLock) {
@@ -392,23 +444,64 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun buildServiceNotification(): Notification {
+        val channelId = "ultimatedisplay_stream"
+        val transportLabel = buildActiveTransportSummary()
+        val overlayActionLabel = if (overlayVisible) "Overlay ausblenden" else "Overlay einblenden"
+        val toggleIntent = Intent(this, HostStreamService::class.java).apply {
+            action = ACTION_TOGGLE_OVERLAY
+        }
+        val togglePi = PendingIntent.getService(
+            this,
+            102,
+            toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val openAppPi = PendingIntent.getActivity(
+            this,
+            103,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val action = Notification.Action.Builder(
+            null,
+            overlayActionLabel,
+            togglePi
+        ).build()
+
+        return Notification.Builder(this, channelId)
+            .setContentTitle("UltimateDisplay · $transportLabel")
+            .setContentText("Browser: http://${findLanIpAddress()}:8765 · Overlay: " + if (overlayVisible) "Ein" else "Aus")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentIntent(openAppPi)
+            .addAction(action)
+            .setOngoing(true)
+            .build()
+    }
+
     private fun startForegroundNotification() {
         val channelId = "ultimatedisplay_stream"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(channelId, "Android Desktop-Streaming", NotificationManager.IMPORTANCE_LOW)
         )
-        val notif = Notification.Builder(this, channelId)
-            .setContentTitle("UltimateDisplay Desktop aktiv")
-            .setContentText("Browser: http://${findLanIpAddress()}:8765")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .build()
-        startForeground(101, notif)
+        startForeground(101, buildServiceNotification())
+    }
+
+    private fun updateForegroundNotification() {
+        if (!serviceRunning.get()) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(101, buildServiceNotification())
+        } catch (_: Throwable) {
+        }
     }
 
     companion object {
         const val IPC_PORT = 18765
         private const val ACTION_USB_PERMISSION = "dev.ultimatedisplay.host.USB_PERMISSION"
+        const val ACTION_TOGGLE_OVERLAY = "dev.ultimatedisplay.host.TOGGLE_OVERLAY"
+        const val ACTION_ATTACH_USB = "dev.ultimatedisplay.host.ATTACH_USB"
 
         @Volatile
         var isRunning: Boolean = false
@@ -421,6 +514,15 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var usbAttached: Boolean = false
+
+        @Volatile
+        var lanClientCount: Int = 0
+
+        @Volatile
+        var webClientCount: Int = 0
+
+        @Volatile
+        var overlayVisible: Boolean = false
 
         @Volatile
         var desktopStatus: String = "Bereit"
@@ -448,6 +550,27 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var activeInstance: HostStreamService? = null
+
+        fun buildActiveTransportSummary(): String {
+            val lanActive = lanClientCount > 0 || webClientCount > 0
+            return when {
+                usbAttached && lanActive -> "USB-C + WLAN aktiv"
+                usbAttached -> "Verbunden über USB-C"
+                lanClientCount > 0 && webClientCount > 0 -> "WLAN aktiv (App + Browser)"
+                lanClientCount > 0 -> "Verbunden über WLAN (App)"
+                webClientCount > 0 -> "Verbunden über WLAN (Browser)"
+                else -> "Bereit (USB-C & WLAN)"
+            }
+        }
+
+        fun setOverlayVisibleFromHost(visible: Boolean) {
+            overlayVisible = visible
+            activeInstance?.setOverlayVisibleInternal(visible)
+        }
+
+        fun attachUsbNow() {
+            activeInstance?.attachUsbAccessoryIfPresent()
+        }
 
         fun requestResolutionFromHost(width: Int, height: Int, dpi: Int) {
             activeWidth = width

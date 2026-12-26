@@ -75,8 +75,8 @@ android {
         applicationId = "${pkg}"
         minSdk = 31
         targetSdk = 35
-        versionCode = udVersionCodeProp ?: 9
-        versionName = "2.1.0"
+        versionCode = udVersionCodeProp ?: 10
+        versionName = "2.2.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -287,6 +287,7 @@ interface RemoteInputCallback {
         quality: Int,
         bitrateMbps: Int
     )
+    fun onTransportStatus(usbActive: Boolean, lanClients: Int, webClients: Int)
 }
 
 object NativeBridge {
@@ -1083,10 +1084,14 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     private val usbReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
-            if (intent.action == ACTION_USB_PERMISSION ||
-                intent.action == UsbManager.ACTION_USB_ACCESSORY_ATTACHED
-            ) {
-                attachUsbAccessoryIfPresent()
+            when (intent.action) {
+                ACTION_USB_PERMISSION, UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                    attachUsbAccessoryIfPresent()
+                }
+                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
+                    usbAttached = false
+                    updateForegroundNotification()
+                }
             }
         }
     }
@@ -1095,7 +1100,10 @@ class HostStreamService : Service(), RemoteInputCallback {
         super.onCreate()
         serviceRunning.set(true)
         isRunning = true
+        activeInstance = this
         daemonConnected = false
+        lanClientCount = 0
+        webClientCount = 0
         desktopStatus = "Starte Streaming-Hub…"
         sentFrames.set(0)
         jpegFrames.set(0)
@@ -1113,6 +1121,7 @@ class HostStreamService : Service(), RemoteInputCallback {
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
+            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
         }
         registerReceiver(usbReceiver, filter, RECEIVER_NOT_EXPORTED)
         usbReceiverRegistered = true
@@ -1123,6 +1132,18 @@ class HostStreamService : Service(), RemoteInputCallback {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_TOGGLE_OVERLAY -> {
+                val nextVisible = !overlayVisible
+                setOverlayVisibleInternal(nextVisible)
+                return START_STICKY
+            }
+            ACTION_ATTACH_USB -> {
+                attachUsbAccessoryIfPresent()
+                return START_STICKY
+            }
+        }
+
         val manualPort = intent?.getIntExtra("manual_connect_port", -1)?.takeIf { it > 0 }
         val startW = intent?.getIntExtra("width", activeWidth)?.takeIf { it >= 800 } ?: activeWidth
         val startH = intent?.getIntExtra("height", activeHeight)?.takeIf { it >= 600 } ?: activeHeight
@@ -1140,6 +1161,7 @@ class HostStreamService : Service(), RemoteInputCallback {
                     height = startH,
                     dpi = startDpi,
                     ipcPort = IPC_PORT,
+                    showOverlay = overlayVisible,
                     manualConnectPort = manualPort
                 ) { line ->
                     desktopStatus = line
@@ -1257,16 +1279,18 @@ class HostStreamService : Service(), RemoteInputCallback {
         }
     }
 
-    private fun attachUsbAccessoryIfPresent() {
+    internal fun attachUsbAccessoryIfPresent() {
         val usbManager = getSystemService(USB_SERVICE) as UsbManager
         val accessory: UsbAccessory = usbManager.accessoryList?.firstOrNull() ?: run {
             usbAttached = false
+            updateForegroundNotification()
             return
         }
         if (usbManager.hasPermission(accessory)) {
             val pfd = usbManager.openAccessory(accessory) ?: return
             NativeBridge.attachUsbFd(pfd.detachFd())
             usbAttached = true
+            updateForegroundNotification()
         } else {
             val permIntent = PendingIntent.getBroadcast(
                 this,
@@ -1359,6 +1383,33 @@ class HostStreamService : Service(), RemoteInputCallback {
         }
     }
 
+    override fun onTransportStatus(usbActive: Boolean, lanClients: Int, webClients: Int) {
+        usbAttached = usbActive
+        lanClientCount = lanClients
+        webClientCount = webClients
+        updateForegroundNotification()
+    }
+
+    internal fun setOverlayVisibleInternal(visible: Boolean) {
+        overlayVisible = visible
+        if (daemonConnected) {
+            sendDaemonSetOverlay(visible)
+        }
+        updateForegroundNotification()
+    }
+
+    private fun sendDaemonSetOverlay(visible: Boolean) {
+        synchronized(daemonWriteLock) {
+            val out = daemonCmdOut ?: return
+            try {
+                out.writeByte(ShellDesktopDaemon.CMD_SET_OVERLAY)
+                out.writeByte(if (visible) 1 else 0)
+                out.flush()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
     private fun sendDaemonSetJpeg(enabled: Boolean) {
         synchronized(daemonWriteLock) {
             val out = daemonCmdOut ?: return
@@ -1401,6 +1452,8 @@ class HostStreamService : Service(), RemoteInputCallback {
         isRunning = false
         daemonConnected = false
         usbAttached = false
+        lanClientCount = 0
+        webClientCount = 0
         desktopStatus = "Gestoppt"
 
         synchronized(daemonWriteLock) {
@@ -1438,23 +1491,64 @@ class HostStreamService : Service(), RemoteInputCallback {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private fun buildServiceNotification(): Notification {
+        val channelId = "ultimatedisplay_stream"
+        val transportLabel = buildActiveTransportSummary()
+        val overlayActionLabel = if (overlayVisible) "Overlay ausblenden" else "Overlay einblenden"
+        val toggleIntent = Intent(this, HostStreamService::class.java).apply {
+            action = ACTION_TOGGLE_OVERLAY
+        }
+        val togglePi = PendingIntent.getService(
+            this,
+            102,
+            toggleIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val openAppPi = PendingIntent.getActivity(
+            this,
+            103,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val action = Notification.Action.Builder(
+            null,
+            overlayActionLabel,
+            togglePi
+        ).build()
+
+        return Notification.Builder(this, channelId)
+            .setContentTitle("UltimateDisplay · $transportLabel")
+            .setContentText("Browser: http://\${findLanIpAddress()}:${cfg.wsPort} · Overlay: " + if (overlayVisible) "Ein" else "Aus")
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setContentIntent(openAppPi)
+            .addAction(action)
+            .setOngoing(true)
+            .build()
+    }
+
     private fun startForegroundNotification() {
         val channelId = "ultimatedisplay_stream"
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(
             NotificationChannel(channelId, "Android Desktop-Streaming", NotificationManager.IMPORTANCE_LOW)
         )
-        val notif = Notification.Builder(this, channelId)
-            .setContentTitle("UltimateDisplay Desktop aktiv")
-            .setContentText("Browser: http://\${findLanIpAddress()}:${cfg.wsPort}")
-            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .build()
-        startForeground(101, notif)
+        startForeground(101, buildServiceNotification())
+    }
+
+    private fun updateForegroundNotification() {
+        if (!serviceRunning.get()) return
+        try {
+            val nm = getSystemService(NotificationManager::class.java)
+            nm.notify(101, buildServiceNotification())
+        } catch (_: Throwable) {
+        }
     }
 
     companion object {
         const val IPC_PORT = 18765
         private const val ACTION_USB_PERMISSION = "${pkg}.USB_PERMISSION"
+        const val ACTION_TOGGLE_OVERLAY = "${pkg}.TOGGLE_OVERLAY"
+        const val ACTION_ATTACH_USB = "${pkg}.ATTACH_USB"
 
         @Volatile
         var isRunning: Boolean = false
@@ -1467,6 +1561,15 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var usbAttached: Boolean = false
+
+        @Volatile
+        var lanClientCount: Int = 0
+
+        @Volatile
+        var webClientCount: Int = 0
+
+        @Volatile
+        var overlayVisible: Boolean = false
 
         @Volatile
         var desktopStatus: String = "Bereit"
@@ -1494,6 +1597,27 @@ class HostStreamService : Service(), RemoteInputCallback {
 
         @Volatile
         var activeInstance: HostStreamService? = null
+
+        fun buildActiveTransportSummary(): String {
+            val lanActive = lanClientCount > 0 || webClientCount > 0
+            return when {
+                usbAttached && lanActive -> "USB-C + WLAN aktiv"
+                usbAttached -> "Verbunden über USB-C"
+                lanClientCount > 0 && webClientCount > 0 -> "WLAN aktiv (App + Browser)"
+                lanClientCount > 0 -> "Verbunden über WLAN (App)"
+                webClientCount > 0 -> "Verbunden über WLAN (Browser)"
+                else -> "Bereit (USB-C & WLAN)"
+            }
+        }
+
+        fun setOverlayVisibleFromHost(visible: Boolean) {
+            overlayVisible = visible
+            activeInstance?.setOverlayVisibleInternal(visible)
+        }
+
+        fun attachUsbNow() {
+            activeInstance?.attachUsbAccessoryIfPresent()
+        }
 
         fun requestResolutionFromHost(width: Int, height: Int, dpi: Int) {
             activeWidth = width
@@ -1564,6 +1688,14 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (HostStreamService.isRunning) {
+            HostStreamService.attachUsbNow()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
@@ -1594,7 +1726,7 @@ class MainActivity : ComponentActivity() {
             val info = packageManager.getPackageInfo(packageName, 0)
             "v\${info.versionName} (Build \${info.longVersionCode})"
         } catch (_: Throwable) {
-            "v2.0.1"
+            "v2.2.0"
         }
 
         setContent {
@@ -1603,6 +1735,10 @@ class MainActivity : ComponentActivity() {
             var running by remember { mutableStateOf(HostStreamService.isRunning) }
             var daemonConnected by remember { mutableStateOf(HostStreamService.daemonConnected) }
             var usbAttached by remember { mutableStateOf(HostStreamService.usbAttached) }
+            var lanClients by remember { mutableStateOf(HostStreamService.lanClientCount) }
+            var webClients by remember { mutableStateOf(HostStreamService.webClientCount) }
+            var overlayVisible by remember { mutableStateOf(HostStreamService.overlayVisible) }
+            var transportSummary by remember { mutableStateOf(HostStreamService.buildActiveTransportSummary()) }
             var sentFrames by remember { mutableStateOf(0L) }
             var jpegFrames by remember { mutableStateOf(0L) }
             var wantsJpeg by remember { mutableStateOf(false) }
@@ -1629,6 +1765,10 @@ class MainActivity : ComponentActivity() {
                     running = HostStreamService.isRunning
                     daemonConnected = HostStreamService.daemonConnected
                     usbAttached = HostStreamService.usbAttached
+                    lanClients = HostStreamService.lanClientCount
+                    webClients = HostStreamService.webClientCount
+                    overlayVisible = HostStreamService.overlayVisible
+                    transportSummary = HostStreamService.buildActiveTransportSummary()
                     sentFrames = HostStreamService.sentFrames.get()
                     jpegFrames = HostStreamService.jpegFrames.get()
                     wantsJpeg = HostStreamService.wantsJpegMode
@@ -1687,27 +1827,61 @@ class MainActivity : ComponentActivity() {
                         Card(modifier = Modifier.fillMaxWidth()) {
                             Column(
                                 modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                // Klare Live-Verbindungsanzeige (USB-C vs. WLAN)
+                                val hasClient = usbAttached || lanClients > 0 || webClients > 0
                                 Text(
-                                    text = "Browser im WLAN öffnen:",
-                                    style = MaterialTheme.typography.labelLarge
+                                    text = (if (hasClient) "● " else "○ ") + transportSummary,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = if (hasClient)
+                                        MaterialTheme.colorScheme.primary
+                                    else
+                                        MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+
+                                HorizontalDivider()
+
+                                // Desktop-Overlay direkt auf dem Handy ein- & ausblenden
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                                        Text(
+                                            text = "Desktop-Overlay auf Handy",
+                                            style = MaterialTheme.typography.titleSmall
+                                        )
+                                        Text(
+                                            text = if (overlayVisible)
+                                                "Eingeblendet (Vorschau auf dem Smartphone)"
+                                            else
+                                                "Ausgeblendet — Handy normal nutzbar",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Switch(
+                                        checked = overlayVisible,
+                                        onCheckedChange = { checked ->
+                                            overlayVisible = checked
+                                            HostStreamService.setOverlayVisibleFromHost(checked)
+                                        }
+                                    )
+                                }
+
+                                HorizontalDivider()
+
                                 Text(
-                                    text = "http://$localIp:${cfg.wsPort}",
-                                    style = MaterialTheme.typography.titleMedium
-                                )
-                                Text(
-                                    text = "Tablet-App (LAN): $localIp:${cfg.lanPort} · USB-C: " +
-                                        if (usbAttached) "Verbunden" else "Bereit",
+                                    text = "Browser: http://$localIp:${cfg.wsPort}  ·  App: $localIp:${cfg.lanPort}",
                                     style = MaterialTheme.typography.bodySmall
                                 )
                                 Text(
-                                    text = "Aktive Auflösung: $activeResText (auch direkt am Client änderbar)",
+                                    text = "Auflösung: $activeResText (auch am Client änderbar)",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.primary
                                 )
-                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
                                 Text(
                                     text = "Status: $statusText",
                                     style = MaterialTheme.typography.bodySmall,
@@ -1718,8 +1892,8 @@ class MainActivity : ComponentActivity() {
                                 )
                                 if (running) {
                                     Text(
-                                        text = "$sentFrames Frames gesendet ($jpegFrames JPEG) · Modus: " +
-                                            if (wantsJpeg) "HTTP-Browser (Full-Res JPEG)" else "Hardware ${cfg.codec.toUpperCase()} (USB-C / Tablet)",
+                                        text = "$sentFrames Frames ($jpegFrames JPEG) · " +
+                                            if (wantsJpeg) "Full-Res JPEG" else "Hardware ${cfg.codec.toUpperCase()}",
                                         style = MaterialTheme.typography.bodySmall
                                     )
                                 }
