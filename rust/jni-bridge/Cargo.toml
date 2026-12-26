@@ -1,0 +1,17 @@
+[package]
+name = "displaybridge-jni"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "displaybridge"
+crate-type = ["cdylib"]
+
+[dependencies]
+displaybridge-protocol = { path = "../protocol" }
+displaybridge-transport = { path = "../transport" }
+jni = "0.21"
+bytes = "1.7"
+tokio = { version = "1.43", features = ["rt-multi-thread", "sync"] }
+android_logger = "0.14"
+log = "0.4"

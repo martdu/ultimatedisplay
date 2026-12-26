@@ -1,0 +1,158 @@
+use crate::{InputCommand, StreamHub};
+use bytes::Bytes;
+use displaybridge_protocol::{decode_touch_payload, FrameHeader, PacketType, HEADER_LEN};
+use futures_util::{SinkExt, StreamExt};
+use mdns_sd::{ServiceDaemon, ServiceInfo};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::tungstenite::Message;
+
+/// Eingebetteter Single-File Browser-Client — direkt vom Smartphone im lokalen WLAN abrufbar.
+const EMBEDDED_WEB_CLIENT: &str = include_str!("../../../web-client/index.html");
+
+pub async fn start_lan_servers(
+    native_port: u16,
+    ws_port: u16,
+    device_name: &str,
+    hub: StreamHub,
+) -> std::io::Result<()> {
+    // 1. mDNS-Zeroconf Broadcast, damit das OnePlus Pad 3 das Pixel 9a automatisch findet
+    if let Ok(mdns) = ServiceDaemon::new() {
+        let service_type = "_displaybridge._tcp.local.";
+        let host_label = format!("{}.local.", device_name.replace(' ', "-"));
+        let ws_port_str = ws_port.to_string();
+        let props = [("ws_port", ws_port_str.as_str())];
+        if let Ok(info) = ServiceInfo::new(
+            service_type,
+            device_name,
+            &host_label,
+            "",
+            native_port,
+            &props[..],
+        ) {
+            let _ = mdns.register(info);
+        }
+    }
+
+    // 2. Native Low-Latency TCP Server für Android-Receiver (OnePlus Pad 3)
+    let native_listener = TcpListener::bind(("0.0.0.0", native_port)).await?;
+    let hub_native = hub.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _addr)) = native_listener.accept().await {
+            let _ = stream.set_nodelay(true); // Nagle aus -> sofortige Zustellung
+            let client_hub = hub_native.clone();
+            tokio::spawn(handle_native_client(stream, client_hub));
+        }
+    });
+
+    // 3. HTTP + WebSocket Server für beliebige Browser im lokalen Netzwerk
+    let ws_listener = TcpListener::bind(("0.0.0.0", ws_port)).await?;
+    tokio::spawn(async move {
+        while let Ok((stream, _addr)) = ws_listener.accept().await {
+            let _ = stream.set_nodelay(true);
+            let client_hub = hub.clone();
+            tokio::spawn(handle_http_or_ws(stream, client_hub));
+        }
+    });
+
+    Ok(())
+}
+
+async fn handle_native_client(stream: TcpStream, hub: StreamHub) {
+    let (mut reader, mut writer) = stream.into_split();
+    let mut video_rx = hub.video_tx.subscribe();
+    let input_tx = hub.input_tx.clone();
+    let _ = input_tx.send(InputCommand::RequestKeyframe);
+
+    let tx_task = tokio::spawn(async move {
+        while let Ok(frame) = video_rx.recv().await {
+            if writer.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    while reader.read_exact(&mut hdr_buf).await.is_ok() {
+        let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+            break;
+        };
+        let mut payload = vec![0u8; hdr.payload_len as usize];
+        if reader.read_exact(&mut payload).await.is_err() {
+            break;
+        }
+        dispatch_input_packet(hdr.packet_type, Bytes::from(payload), &input_tx);
+    }
+
+    tx_task.abort();
+}
+
+async fn handle_http_or_ws(mut stream: TcpStream, hub: StreamHub) {
+    // Erste Bytes ansehen: WebSocket-Upgrade oder normaler HTTP-GET für index.html?
+    let mut peek_buf = [0u8; 512];
+    let Ok(n) = stream.peek(&mut peek_buf).await else {
+        return;
+    };
+    let head = String::from_utf8_lossy(&peek_buf[..n]);
+
+    if !head.to_ascii_lowercase().contains("upgrade: websocket") {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{}",
+            EMBEDDED_WEB_CLIENT.len(),
+            EMBEDDED_WEB_CLIENT
+        );
+        let _ = stream.write_all(response.as_bytes()).await;
+        return;
+    }
+
+    let Ok(ws_stream) = tokio_tungstenite::accept_async(stream).await else {
+        return;
+    };
+
+    let (mut ws_tx, mut ws_rx) = ws_stream.split();
+    let mut video_rx = hub.video_tx.subscribe();
+    let input_tx = hub.input_tx.clone();
+    let _ = input_tx.send(InputCommand::RequestKeyframe);
+
+    let send_loop = tokio::spawn(async move {
+        while let Ok(frame) = video_rx.recv().await {
+            if ws_tx.send(Message::Binary(frame)).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        if let Message::Binary(bin) = msg {
+            if bin.len() >= HEADER_LEN {
+                if let Ok(hdr) = FrameHeader::decode(&bin[..HEADER_LEN]) {
+                    let payload = Bytes::copy_from_slice(&bin[HEADER_LEN..]);
+                    dispatch_input_packet(hdr.packet_type, payload, &input_tx);
+                }
+            }
+        }
+    }
+
+    send_loop.abort();
+}
+
+fn dispatch_input_packet(
+    packet_type: PacketType,
+    payload: Bytes,
+    tx: &tokio::sync::mpsc::UnboundedSender<InputCommand>,
+) {
+    match packet_type {
+        PacketType::TouchEvent => {
+            if let Ok(t) = decode_touch_payload(payload) {
+                let _ = tx.send(InputCommand::Touch(t));
+            }
+        }
+        PacketType::NavAction if !payload.is_empty() => {
+            let _ = tx.send(InputCommand::Nav(payload[0]));
+        }
+        PacketType::KeyframeRequest => {
+            let _ = tx.send(InputCommand::RequestKeyframe);
+        }
+        _ => {}
+    }
+}

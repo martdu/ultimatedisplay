@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no" />
+  <title>DisplayBridge — Browser Monitor</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #090d14; color: #e2e8f0; font-family: system-ui, -apple-system, sans-serif; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: #111827; border-bottom: 1px solid #1f2937; font-size: 13px; }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    button { background: #1e293b; color: #f8fafc; border: 1px solid #334155; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 12px; }
+    button:hover { background: #2563eb; border-color: #2563eb; }
+    main { flex: 1; display: grid; place-items: center; position: relative; touch-action: none; }
+    canvas { max-width: 100%; max-height: 100%; background: #000; touch-action: none; cursor: crosshair; }
+  </style>
+</head>
+<body>
+  <header>
+    <div><strong>DisplayBridge Browser-Receiver</strong> · <span id="status">Verbinde…</span></div>
+    <div class="controls">
+      <button onclick="sendNav(1)">Zurück</button>
+      <button onclick="sendNav(2)">Home</button>
+      <button onclick="sendNav(3)">Übersicht</button>
+      <button onclick="document.documentElement.requestFullscreen()">Vollbild</button>
+    </div>
+  </header>
+  <main>
+    <canvas id="screen" width="2400" height="1714"></canvas>
+  </main>
+
+  <script>
+    const canvas = document.getElementById('screen');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/stream';
+
+    let ws;
+    let decoder;
+    let seq = 1;
+
+    function initDecoder() {
+      if (!('VideoDecoder' in window)) {
+        statusEl.textContent = 'WebCodecs wird von diesem Browser nicht unterstützt (Chrome/Edge/Safari 16.4+ nutzen)';
+        return;
+      }
+      decoder = new VideoDecoder({
+        output: (frame) => {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+          }
+          ctx.drawImage(frame, 0, 0);
+          frame.close();
+        },
+        error: (err) => console.error('Decoder-Fehler:', err)
+      });
+      decoder.configure({
+        codec: 'hev1.1.6.L120.90',
+        optimizeForLatency: true,
+        hardwareAcceleration: 'prefer-hardware'
+      });
+    }
+
+    function connect() {
+      ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      ws.onopen = () => { statusEl.textContent = 'Verbunden (' + location.host + ')'; };
+      ws.onclose = () => { statusEl.textContent = 'Getrennt — verbinde neu…'; setTimeout(connect, 1500); };
+      ws.onmessage = (ev) => {
+        const view = new DataView(ev.data);
+        if (view.byteLength < 20 || view.getUint8(0) !== 0x44 || view.getUint8(1) !== 0x42) return;
+        const type = view.getUint8(3);
+        if (type === 0x10 && decoder && decoder.state === 'configured') {
+          const ptsUs = view.getUint32(8, false);
+          const payloadLen = view.getUint32(12, false);
+          const flags = view.getUint8(16);
+          const isKey = (flags & 0x01) !== 0;
+          const nal = new Uint8Array(ev.data, 20, payloadLen - 4);
+          decoder.decode(new EncodedVideoChunk({
+            type: isKey ? 'key' : 'delta',
+            timestamp: ptsUs,
+            data: nal
+          }));
+        }
+      };
+    }
+
+    function sendTouch(action, e) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const rect = canvas.getBoundingClientRect();
+      const nx = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+      const buf = new ArrayBuffer(28);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x44); v.setUint8(1, 0x42); v.setUint8(2, 0x01); v.setUint8(3, 0x20);
+      v.setUint32(4, seq++, false);
+      v.setUint32(8, Math.floor(performance.now() * 1000) >>> 0, false);
+      v.setUint32(12, 12, false);
+      v.setUint8(16, action);
+      v.setUint8(17, e.pointerId & 0xff);
+      v.setUint8(18, e.pointerType === 'pen' ? 2 : e.pointerType === 'mouse' ? 3 : 1);
+      v.setUint8(19, 1);
+      v.setUint16(20, Math.round(nx * 65535), false);
+      v.setUint16(22, Math.round(ny * 65535), false);
+      v.setUint16(24, Math.round((e.pressure || 0.5) * 65535), false);
+      v.setUint16(26, 0, false);
+      ws.send(buf);
+    }
+
+    function sendNav(cmd) {
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      const buf = new ArrayBuffer(20);
+      const v = new DataView(buf);
+      v.setUint8(0, 0x44); v.setUint8(1, 0x42); v.setUint8(2, 0x01); v.setUint8(3, 0x22);
+      v.setUint32(4, seq++, false);
+      v.setUint32(8, Math.floor(performance.now() * 1000) >>> 0, false);
+      v.setUint32(12, 4, false);
+      v.setUint8(16, cmd);
+      ws.send(buf);
+    }
+
+    canvas.addEventListener('pointerdown', (e) => { canvas.setPointerCapture(e.pointerId); sendTouch(0, e); });
+    canvas.addEventListener('pointermove', (e) => { if (e.buttons > 0 || e.pointerType === 'touch') sendTouch(1, e); });
+    canvas.addEventListener('pointerup', (e) => sendTouch(2, e));
+    canvas.addEventListener('pointercancel', (e) => sendTouch(3, e));
+
+    initDecoder();
+    connect();
+  </script>
+</body>
+</html>

@@ -1,0 +1,51 @@
+use bytes::BytesMut;
+use displaybridge_protocol::{FrameHeader, PacketType, HEADER_LEN};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+pub async fn connect_and_stream<F>(
+    host_addr: &str,
+    mut touch_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut on_video_frame: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(u32, bool, bool, &[u8]) + Send + 'static,
+{
+    let stream = TcpStream::connect(host_addr).await?;
+    stream.set_nodelay(true)?;
+    let (mut reader, mut writer) = stream.into_split();
+
+    // Touch-Rückkanal (Tablet -> Smartphone)
+    let tx_task = tokio::spawn(async move {
+        while let Some(pkt) = touch_rx.recv().await {
+            if writer.write_all(&pkt).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Video-Empfangsschleife mit wiederverwendetem Puffer (keine per-Frame Allokation)
+    let mut hdr_buf = [0u8; HEADER_LEN];
+    let mut payload_buf = BytesMut::with_capacity(256 * 1024);
+
+    while reader.read_exact(&mut hdr_buf).await.is_ok() {
+        let Ok(hdr) = FrameHeader::decode(&hdr_buf) else {
+            break;
+        };
+        let len = hdr.payload_len as usize;
+        payload_buf.resize(len, 0);
+        if reader.read_exact(&mut payload_buf[..len]).await.is_err() {
+            break;
+        }
+        if hdr.packet_type == PacketType::VideoFrame && len >= 4 {
+            let flags = payload_buf[0];
+            let is_keyframe = (flags & 0x01) != 0;
+            let is_csd = (flags & 0x02) != 0;
+            on_video_frame(hdr.pts_us, is_keyframe, is_csd, &payload_buf[4..len]);
+        }
+    }
+
+    tx_task.abort();
+    Ok(())
+}

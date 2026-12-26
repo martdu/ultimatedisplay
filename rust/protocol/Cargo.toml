@@ -1,0 +1,8 @@
+[package]
+name = "displaybridge-protocol"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bytes = "1.7"
+thiserror = "2.0"

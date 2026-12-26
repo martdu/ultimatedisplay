@@ -1,0 +1,6 @@
+{
+  "name": "DisplayBridge — Rust & Android Zweitbildschirm-Studio",
+  "description": "Effizientes Rust- und Android-Projekt für USB-C- und LAN-Zweitbildschirm-Streaming mit Touch-Rückübertragung sowie integriertem Browser-Receiver.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

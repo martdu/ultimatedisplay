@@ -1,0 +1,67 @@
+name: Build Android APKs (Rust + Gradle)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-apks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Java 17 einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Rust Toolchain & Android ARM64 Target einrichten
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: cargo-ndk installieren
+        uses: taiki-e/install-action@cargo-ndk
+
+      - name: Android SDK & NDK r27 installieren
+        uses: android-actions/setup-android@v3
+
+      - name: Android NDK & API 35 Plattform installieren
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> $GITHUB_ENV
+
+      - name: Rust-Bibliothek (libdisplaybridge.so) für ARM64 bauen
+        run: |
+          chmod +x scripts/build-rust-android.sh
+          ./scripts/build-rust-android.sh
+
+      - name: Gradle 8.11 einrichten
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Host-APK (Pixel 9a) bauen
+        working-directory: android-host
+        run: gradle assembleDebug --no-daemon
+
+      - name: Receiver-APK (OnePlus Pad 3) bauen
+        working-directory: android-receiver
+        run: gradle assembleDebug --no-daemon
+
+      - name: Host-APK (Pixel 9a) als Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisplayBridge-Host-Pixel9a-APK
+          path: android-host/app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Receiver-APK (OnePlus Pad 3) als Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: DisplayBridge-Receiver-Tablet-APK
+          path: android-receiver/app/build/outputs/apk/debug/app-debug.apk
